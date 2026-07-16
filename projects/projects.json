@@ -1,0 +1,14 @@
+{
+  "projects": [
+    {
+      "name": "DE26",
+      "match_type": "name_prefix",
+      "match_value": "TLG"
+    },
+    {
+      "name": "TEST",
+      "match_type": "all",
+      "match_value": ""
+    }
+  ]
+}

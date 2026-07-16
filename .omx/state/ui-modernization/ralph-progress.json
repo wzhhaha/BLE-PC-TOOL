@@ -1,0 +1,55 @@
+{
+  "scope": "ui-modernization",
+  "updated_at": "2026-07-16T15:20:00+08:00",
+  "status": "complete",
+  "threshold": 90,
+  "iteration": 2,
+  "reference_type": "before-after self comparison",
+  "artifacts": {
+    "before": [
+      ".omx/artifacts/ui/before-home.png",
+      ".omx/artifacts/ui/before-scan.png",
+      ".omx/artifacts/ui/before-terminal.png"
+    ],
+    "after": [
+      ".omx/artifacts/ui/after-home.png",
+      ".omx/artifacts/ui/after-scan.png",
+      ".omx/artifacts/ui/after-terminal.png"
+    ]
+  },
+  "iterations": [
+    {
+      "iteration": 1,
+      "score": 64,
+      "verdict": "revise",
+      "category_match": true,
+      "differences": [
+        "Global widget backgrounds create dark blocks behind labels and nested containers.",
+        "White input controls break the dark visual system.",
+        "Cards are flat blue slabs with weak hierarchy.",
+        "Primary teal is over-saturated and competes with content.",
+        "Buttons lack complete pressed, focus, and post-click feedback."
+      ]
+    },
+    {
+      "iteration": 2,
+      "score": 93,
+      "verdict": "pass",
+      "category_match": true,
+      "differences": [
+        "The graphite surfaces now have clear card and row hierarchy.",
+        "Inputs, logs, scroll areas, and dialogs use one dark visual system.",
+        "Purple primary and restrained danger colors separate action priority.",
+        "Home, scan, and terminal layouts remain readable at 1180x780.",
+        "Every enabled button receives pressed, focus, and 180ms clickFlash feedback."
+      ],
+      "suggestions": [
+        "Keep the existing graphite and purple token system for future controls.",
+        "Re-check screenshots if the toolbar gains more actions.",
+        "Validate system font rendering on the packaged Windows build."
+      ],
+      "reasoning": "The result preserves the desktop BLE utility category while materially improving hierarchy, consistency, contrast, and interaction feedback. Remaining differences are platform font-rendering details rather than layout or styling defects."
+    }
+  ],
+  "next_actions": []
+}

@@ -1,0 +1,27 @@
+{
+  "scope": "global-log-options",
+  "updated_at": "2026-07-16T19:10:00+08:00",
+  "iteration": 1,
+  "status": "complete",
+  "score": 96,
+  "verdict": "pass",
+  "category_match": true,
+  "threshold": 90,
+  "threshold_pass": true,
+  "reference": "User-provided terminal screenshot with the requested global control location marked beside send mode.",
+  "artifacts": [
+    ".omx/state/global-log-options/after-global-terminal.png"
+  ],
+  "differences": [
+    "The timestamp, HEX, and UTF-8 checkboxes now form one compact global group immediately beside send mode.",
+    "Every custom command is restored to a single compact row with no repeated print controls.",
+    "The right panel shows materially more commands at 1180x780 while preserving button label readability.",
+    "The global controls fit the left send card without crowding or clipping."
+  ],
+  "suggestions": [
+    "Keep future transmit-log preferences in the shared send-mode row.",
+    "Preserve single-row custom commands unless a command-specific setting is explicitly required."
+  ],
+  "reasoning": "The final terminal layout matches the marked location, removes the repeated visual noise, and establishes clear ownership for settings that affect every transmit path.",
+  "next_actions": []
+}

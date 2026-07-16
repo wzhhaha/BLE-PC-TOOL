@@ -1,0 +1,30 @@
+{
+  "scope": "app-branding",
+  "updated_at": "2026-07-16T20:05:00+08:00",
+  "iteration": 1,
+  "status": "complete",
+  "score": 97,
+  "verdict": "pass",
+  "category_match": true,
+  "threshold": 90,
+  "threshold_pass": true,
+  "reference": "User requirement: exact branded title/EXE name with code-defined V1.0 and D:/desktop/OIP.webp as the application icon.",
+  "artifacts": [
+    ".omx/state/app-branding/after-branded-home.png",
+    ".omx/state/app-branding/app-icon-preview-128.png",
+    ".omx/state/app-branding/packaged-icon.png"
+  ],
+  "differences": [
+    "The exact branded name is used as the home title and fits at 1180x780 without clipping.",
+    "The generated icon retains the supplied cat image and center composition.",
+    "The ICO exposes nine sizes from 16x16 through 256x256 for Windows shell and taskbar contexts.",
+    "The icon extracted back from the packaged executable matches the supplied cat identity.",
+    "Window title, Qt application metadata, home title, and build name all derive from the same V1.0 constant."
+  ],
+  "suggestions": [
+    "Change only APP_VERSION for future version releases.",
+    "Keep assets/app_icon.ico bundled whenever the PyInstaller command is changed."
+  ],
+  "reasoning": "The branded identity is consistent across visible application surfaces and the generated multi-resolution icon faithfully preserves the supplied reference image.",
+  "next_actions": []
+}

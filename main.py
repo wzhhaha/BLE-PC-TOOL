@@ -1,0 +1,3036 @@
+from __future__ import annotations
+
+import asyncio
+import codecs
+import concurrent.futures
+import json
+import re
+import sys
+import threading
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, TextIO
+
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QSpinBox,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from bleak import BleakClient, BleakScanner
+
+
+APP_VERSION = "V1.0"
+APP_NAME_PREFIX = "BLE上位机-所属宗门南北绿豆宗"
+APP_DISPLAY_NAME = f"{APP_NAME_PREFIX}-{APP_VERSION}"
+APP_ICON_RESOURCE = Path("assets") / "app_icon.ico"
+
+SEND_MODES = ("HEX", "UTF-8", "字符串")
+MAX_VISIBLE_LOG_BYTES = 10 * 1024 * 1024
+COMMANDS_FILE_NAME = "commands.txt"
+COMMAND_LOG_OPTIONS_HEADER = "# BLE_TOOL_LOG_OPTIONS"
+LOG_SECTION_SEPARATOR = " \u2502 "
+LOG_TIMESTAMP_COLOR = "#22D3EE"
+LOG_SEPARATOR_COLOR = "#F472B6"
+LOG_TEXT_COLOR = "#DCE7F5"
+LOG_TIMESTAMP_PATTERN = re.compile(r"^\[\d{2}:\d{2}:\d{2}\.\d{3}\]")
+PROJECTS_DIR_NAME = "projects"
+PROJECTS_FILE_NAME = "projects.json"
+MATCH_TYPE_ALL = "all"
+MATCH_TYPE_NAME_PREFIX = "name_prefix"
+MATCH_TYPE_NAME_CONTAINS = "name_contains"
+MATCH_TYPE_MAC_CONTAINS = "mac_contains"
+MATCH_TYPE_LABELS = {
+    MATCH_TYPE_ALL: "扫描所有 BLE 设备",
+    MATCH_TYPE_NAME_PREFIX: "名称前缀匹配",
+    MATCH_TYPE_NAME_CONTAINS: "名称包含匹配",
+    MATCH_TYPE_MAC_CONTAINS: "MAC 地址包含匹配",
+}
+
+
+@dataclass(slots=True)
+class DeviceRecord:
+    name: str
+    address: str
+    rssi: str
+    device: object
+    paired: bool = False
+
+
+@dataclass(slots=True)
+class PairingPrompt:
+    device_name: str
+    address: str
+    kind: str
+    pin: str = ""
+    response: concurrent.futures.Future | None = None
+
+
+@dataclass(slots=True)
+class ProjectConfig:
+    name: str
+    match_type: str = MATCH_TYPE_ALL
+    match_value: str = ""
+
+    def normalized(self) -> "ProjectConfig":
+        name = self.name.strip()
+        match_type = self.match_type if self.match_type in MATCH_TYPE_LABELS else MATCH_TYPE_ALL
+        match_value = self.match_value.strip()
+        if match_type == MATCH_TYPE_ALL:
+            match_value = ""
+        return ProjectConfig(name=name, match_type=match_type, match_value=match_value)
+
+    def validate(self) -> None:
+        if not self.name.strip():
+            raise ValueError("项目名称不能为空。")
+        if self.match_type not in MATCH_TYPE_LABELS:
+            raise ValueError(f"不支持的匹配类型: {self.match_type}")
+        if self.match_type != MATCH_TYPE_ALL and not self.match_value.strip():
+            raise ValueError("当前匹配类型需要填写匹配内容。")
+
+    def to_dict(self) -> dict[str, str]:
+        normalized = self.normalized()
+        return {
+            "name": normalized.name,
+            "match_type": normalized.match_type,
+            "match_value": normalized.match_value,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "ProjectConfig":
+        if not isinstance(data, dict):
+            raise ValueError("项目配置必须是对象。")
+        config = cls(
+            name=str(data.get("name", "")).strip(),
+            match_type=str(data.get("match_type", MATCH_TYPE_ALL)).strip(),
+            match_value=str(data.get("match_value", "")).strip(),
+        ).normalized()
+        config.validate()
+        return config
+
+    def match_summary(self) -> str:
+        if self.match_type == MATCH_TYPE_NAME_PREFIX:
+            return f"名称以“{self.match_value}”开头"
+        if self.match_type == MATCH_TYPE_NAME_CONTAINS:
+            return f"名称包含“{self.match_value}”"
+        if self.match_type == MATCH_TYPE_MAC_CONTAINS:
+            return f"MAC 地址包含“{self.match_value}”"
+        return "所有 BLE 设备"
+
+    def matches(self, device_name: str, address: str) -> bool:
+        value = self.match_value.strip()
+        if self.match_type == MATCH_TYPE_ALL or not value:
+            return True
+        if self.match_type == MATCH_TYPE_NAME_PREFIX:
+            return device_name.casefold().startswith(value.casefold())
+        if self.match_type == MATCH_TYPE_NAME_CONTAINS:
+            return value.casefold() in device_name.casefold()
+        if self.match_type == MATCH_TYPE_MAC_CONTAINS:
+            address_text = address.upper().replace("-", ":")
+            value_text = value.upper().replace("-", ":")
+            if value_text in address_text:
+                return True
+            mac_fragment = normalize_mac_fragment(value)
+            return bool(mac_fragment) and mac_fragment in normalize_mac_fragment(address)
+        return True
+
+
+@dataclass(slots=True)
+class LogEntry:
+    tag: str
+    message: str
+    byte_len: int
+
+
+@dataclass(slots=True, frozen=True)
+class TxLogOptions:
+    show_timestamp: bool = True
+    show_hex: bool = True
+    show_utf8: bool = True
+
+
+@dataclass(slots=True)
+class CommandConfig:
+    mode: str
+    interval_ms: int
+    content: str
+
+
+def get_app_directory() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def get_resource_path(relative_path: str | Path) -> Path:
+    bundle_directory = getattr(sys, "_MEIPASS", None)
+    base_directory = (
+        Path(bundle_directory)
+        if bundle_directory
+        else Path(__file__).resolve().parent
+    )
+    return base_directory / Path(relative_path)
+
+
+def get_application_icon() -> QIcon:
+    return QIcon(str(get_resource_path(APP_ICON_RESOURCE)))
+
+
+def configure_application(app: QApplication) -> None:
+    app.setApplicationName(APP_DISPLAY_NAME)
+    app.setApplicationDisplayName(APP_DISPLAY_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    icon = get_application_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
+
+
+def sanitize_filename(name: str) -> str:
+    safe_name = re.sub(r'[<>:"/\\|?*]+', "_", name.strip())
+    safe_name = safe_name.replace(" ", "_")
+    return safe_name or "device"
+
+
+def normalize_mac_fragment(value: str) -> str:
+    return re.sub(r"[^0-9A-F]", "", value.upper())
+
+
+def default_project_configs() -> list[ProjectConfig]:
+    return [
+        ProjectConfig("DE26", MATCH_TYPE_NAME_PREFIX, "TLG"),
+        ProjectConfig("TEST", MATCH_TYPE_ALL, ""),
+    ]
+
+
+def current_time_text() -> str:
+    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def format_bytes(
+    data: bytes,
+    show_hex: bool = True,
+    show_utf8: bool = True,
+) -> str:
+    parts: list[str] = []
+    if show_hex:
+        parts.append(f"HEX: {data.hex(' ').upper()}")
+    if show_utf8:
+        utf8_text = data.decode("utf-8", errors="replace")
+        safe_utf8 = utf8_text.replace("\r", "\\r").replace("\n", "\\n")
+        parts.append(f"UTF8: {safe_utf8}")
+    return LOG_SECTION_SEPARATOR.join(parts)
+
+
+def format_tx_log(data: bytes, timestamp: str, options: TxLogOptions) -> str:
+    prefix = f"[{timestamp}] " if options.show_timestamp else ""
+    payload_text = format_bytes(data, options.show_hex, options.show_utf8)
+    return f"{prefix}TX  {payload_text}".rstrip()
+
+
+def format_rx_log(data: bytes, timestamp: str, options: TxLogOptions) -> str:
+    prefix = f"[{timestamp}] " if options.show_timestamp else ""
+    payload_text = format_bytes(data, options.show_hex, options.show_utf8)
+    return f"{prefix}RX  {payload_text}".rstrip()
+
+
+def parse_payload(mode: str, raw_text: str) -> bytes:
+    if mode == "HEX":
+        cleaned = raw_text.strip()
+        if not cleaned:
+            raise ValueError("请输入要发送的 HEX 数据。")
+        try:
+            return bytes.fromhex(cleaned)
+        except ValueError as exc:
+            raise ValueError("HEX 数据格式错误，请使用类似 01 0A FF 的格式。") from exc
+
+    if mode == "UTF-8":
+        return raw_text.encode("utf-8")
+
+    try:
+        decoded = codecs.decode(raw_text, "unicode_escape")
+    except Exception as exc:
+        raise ValueError(r"字符串模式格式错误，可使用 \r \n \t \xAA 这类转义。") from exc
+    return decoded.encode("utf-8")
+
+
+class ButtonFeedbackFilter(QObject):
+    """Adds a short release highlight to every button, including dialog buttons."""
+
+    def eventFilter(self, watched, event) -> bool:
+        if isinstance(watched, QPushButton) and watched.isEnabled():
+            event_type = event.type()
+            mouse_release = event_type == QEvent.MouseButtonRelease
+            keyboard_release = event_type == QEvent.KeyRelease and event.key() in {
+                Qt.Key_Space,
+                Qt.Key_Return,
+                Qt.Key_Enter,
+            }
+            if mouse_release or keyboard_release:
+                self._flash(watched)
+        return super().eventFilter(watched, event)
+
+    @staticmethod
+    def _refresh_style(button: QPushButton) -> None:
+        button.style().unpolish(button)
+        button.style().polish(button)
+        button.update()
+
+    def _flash(self, button: QPushButton) -> None:
+        generation = int(button.property("clickFlashGeneration") or 0) + 1
+        button.setProperty("clickFlashGeneration", generation)
+        button.setProperty("clickFlash", True)
+        self._refresh_style(button)
+        QTimer.singleShot(
+            180,
+            lambda target=button, value=generation: self._clear_flash(target, value),
+        )
+
+    def _clear_flash(self, button: QPushButton, generation: int) -> None:
+        try:
+            if button.property("clickFlashGeneration") != generation:
+                return
+            button.setProperty("clickFlash", False)
+            self._refresh_style(button)
+        except RuntimeError:
+            pass
+
+
+class BleController(QObject):
+    scan_finished = Signal(object)
+    connected = Signal(object, str, str)
+    disconnected = Signal(bool)
+    pairing_changed = Signal(str, bool, str)
+    pairing_prompt = Signal(object)
+    log_message = Signal(str, str)
+    error_occurred = Signal(str)
+    status_changed = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+        self._devices: dict[str, DeviceRecord] = {}
+        self._client: BleakClient | None = None
+        self._connected_device: DeviceRecord | None = None
+        self._last_device: DeviceRecord | None = None
+        self._last_address: str | None = None
+        self._write_char = None
+        self._notify_char = None
+        self._shutting_down = False
+        self._intentional_disconnect = False
+        self._is_connected = False
+        self._scan_cycle_active = False
+        self._scan_future: concurrent.futures.Future | None = None
+        self._pairing_addresses: set[str] = set()
+        self._pairing_prompt_errors: dict[str, str] = {}
+        self._log_options = TxLogOptions()
+
+    @property
+    def is_connected(self) -> bool:
+        return self._is_connected
+
+    @property
+    def last_device(self) -> DeviceRecord | None:
+        return self._last_device
+
+    def set_log_options(self, options: TxLogOptions) -> None:
+        self._log_options = options
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def scan(self, project: ProjectConfig | None = None) -> None:
+        if self._loop.is_closed() or self._scan_cycle_active:
+            return
+        future = asyncio.run_coroutine_threadsafe(self._scan(project), self._loop)
+        self._scan_future = future
+        future.add_done_callback(self._on_scan_done)
+
+    def stop_scan(self) -> None:
+        future = self._scan_future
+        if future is not None and not future.done():
+            future.cancel()
+
+    def _on_scan_done(self, future: concurrent.futures.Future) -> None:
+        if self._scan_future is future:
+            self._scan_future = None
+
+    def reset_scan_results(self) -> None:
+        self._devices = {}
+        self.scan_finished.emit([])
+
+    def connect_to(self, address: str) -> None:
+        asyncio.run_coroutine_threadsafe(self._connect(address), self._loop)
+
+    def reconnect_last(self) -> None:
+        if not self._last_address:
+            self.error_occurred.emit("没有可重连的设备，请先扫描并连接。")
+            return
+        asyncio.run_coroutine_threadsafe(self._connect(self._last_address), self._loop)
+
+    def disconnect_from_device(self) -> None:
+        if self._loop.is_closed():
+            return
+        asyncio.run_coroutine_threadsafe(
+            self._disconnect(emit_signal=True, user_requested=True),
+            self._loop,
+        )
+
+    def pair_device(self, address: str) -> None:
+        if self._loop.is_closed():
+            return
+        asyncio.run_coroutine_threadsafe(self._pair(address), self._loop)
+
+    def unpair_device(self, address: str) -> None:
+        if self._loop.is_closed():
+            return
+        asyncio.run_coroutine_threadsafe(self._unpair(address), self._loop)
+
+    def send_payload(
+        self,
+        payload: bytes,
+        log_options: TxLogOptions | None = None,
+    ) -> None:
+        if self._loop.is_closed():
+            return
+        options = log_options or self._log_options
+        self._log_options = options
+        asyncio.run_coroutine_threadsafe(self._send(payload, options), self._loop)
+
+    async def _scan(self, project: ProjectConfig | None) -> None:
+        self._scan_cycle_active = True
+        try:
+            discovered = await BleakScanner.discover(timeout=1.0, return_adv=True)
+            for address, payload in discovered.items():
+                device, advertisement = payload
+                raw_name = (device.name or getattr(advertisement, "local_name", "") or "").strip()
+                if project is not None and not project.matches(raw_name, address):
+                    continue
+                display_name = raw_name or "(无名称)"
+                rssi_value = getattr(advertisement, "rssi", None)
+                if rssi_value is None:
+                    rssi_value = getattr(device, "rssi", None)
+                rssi_text = str(rssi_value) if rssi_value is not None else "--"
+                existing = self._devices.get(address)
+                record = DeviceRecord(
+                    name=display_name,
+                    address=address,
+                    rssi=rssi_text,
+                    device=device,
+                    paired=existing.paired if existing is not None else False,
+                )
+                if existing is None:
+                    record.paired = await self._read_pairing_state(record)
+                self._devices[address] = record
+
+            records = sorted(
+                self._devices.values(),
+                key=lambda item: (item.name == "(无名称)", item.name, item.address),
+            )
+            self.scan_finished.emit(records)
+        except Exception as exc:
+            self.error_occurred.emit(f"扫描失败: {exc}")
+        finally:
+            self._scan_cycle_active = False
+
+    async def _connect(self, address: str) -> None:
+        record = self._resolve_record(address)
+        if record is None:
+            self.error_occurred.emit("设备不存在，请先重新扫描。")
+            return
+
+        await self._disconnect(emit_signal=False, user_requested=False)
+        self.status_changed.emit(f"正在连接 {record.name} ...")
+
+        client: BleakClient | None = None
+        try:
+            write_char = None
+            notify_char = None
+            characteristics = []
+            for attempt in range(2):
+                target = record.device if record.device is not None else record.address
+                client_options = {}
+                if sys.platform == "win32":
+                    client_options["winrt"] = {"use_cached_services": False}
+                client = BleakClient(
+                    target,
+                    disconnected_callback=self._handle_client_disconnected,
+                    timeout=15.0,
+                    pair=record.paired,
+                    **client_options,
+                )
+                await client.connect()
+                characteristics = self._collect_characteristics(client.services)
+                write_char = self._pick_write_characteristic(characteristics)
+                if write_char is not None:
+                    notify_char = self._pick_notify_characteristic(characteristics)
+                    break
+
+                summary = self._describe_characteristics(characteristics)
+                self.log_message.emit(
+                    f"[{self._now()}] 未发现可写特征，当前 GATT 特征: {summary}",
+                    "err",
+                )
+                if client.is_connected:
+                    await client.disconnect()
+                client = None
+
+                if attempt == 0:
+                    self.status_changed.emit("未找到可写特征，正在刷新 GATT 服务后重试...")
+                    await asyncio.sleep(0.8)
+                    try:
+                        refreshed_device = await BleakScanner.find_device_by_address(
+                            record.address,
+                            timeout=3.0,
+                        )
+                        if refreshed_device is not None:
+                            record.device = refreshed_device
+                    except Exception as exc:
+                        self.log_message.emit(
+                            f"[{self._now()}] 刷新蓝牙设备信息失败，将使用原设备信息重试: {exc}",
+                            "err",
+                        )
+                    continue
+
+                raise RuntimeError(
+                    "刷新 GATT 服务并重试后仍未找到可写特征。"
+                    f"发现的特征: {summary}"
+                )
+
+            if client is None or write_char is None:
+                raise RuntimeError("未找到可写特征，无法发送数据。")
+            if notify_char is not None:
+                await client.start_notify(notify_char, self._handle_notification)
+
+            record.paired = await self._read_pairing_state(record)
+
+            self._client = client
+            self._connected_device = record
+            self._last_device = record
+            self._last_address = record.address
+            self._write_char = write_char
+            self._notify_char = notify_char
+            self._is_connected = True
+
+            notify_uuid = notify_char.uuid if notify_char is not None else "未找到通知特征"
+            self.connected.emit(record, write_char.uuid, notify_uuid)
+            self.status_changed.emit(f"[{self._now()}] 已连接 {record.name}")
+            self.log_message.emit(f"[{self._now()}] 已连接设备: {record.name} ({record.address})", "sys")
+            self.log_message.emit(f"[{self._now()}] 写特征 UUID: {write_char.uuid}", "sys")
+            self.log_message.emit(f"[{self._now()}] 通知特征 UUID: {notify_uuid}", "sys")
+        except Exception as exc:
+            try:
+                if client is not None and client.is_connected:
+                    await client.disconnect()
+            except Exception:
+                pass
+            self._clear_connection_state()
+            self.error_occurred.emit(f"连接失败: {exc}")
+
+    async def _pair(self, address: str) -> None:
+        if address in self._pairing_addresses:
+            return
+
+        record = self._resolve_record(address)
+        if record is None:
+            self.error_occurred.emit("设备不存在，请先重新扫描。")
+            return
+
+        self._pairing_addresses.add(address)
+        temporary_client: BleakClient | None = None
+        try:
+            if sys.platform == "win32":
+                await self._pair_windows(record)
+            else:
+                active_client = self._client
+                if (
+                    active_client is not None
+                    and self._connected_device is not None
+                    and self._connected_device.address == address
+                    and active_client.is_connected
+                ):
+                    await active_client.pair()
+                else:
+                    target = record.device if record.device is not None else record.address
+                    temporary_client = BleakClient(target, timeout=30.0, pair=True)
+                    await temporary_client.connect()
+
+            self._set_pairing_state(address, True)
+            message = f"[{self._now()}] 已配对 {record.name}"
+            self.pairing_changed.emit(address, True, message)
+            self.status_changed.emit(message)
+            self.log_message.emit(
+                f"[{self._now()}] 已配对设备: {record.name} ({record.address})",
+                "sys",
+            )
+        except Exception as exc:
+            self.error_occurred.emit(f"配对失败: {exc}")
+        finally:
+            if temporary_client is not None:
+                try:
+                    if temporary_client.is_connected:
+                        await temporary_client.disconnect()
+                except Exception:
+                    pass
+            self._pairing_addresses.discard(address)
+
+    async def _pair_windows(self, record: DeviceRecord) -> None:
+        from winrt.windows.devices.bluetooth import BluetoothLEDevice
+        from winrt.windows.devices.enumeration import (
+            DeviceInformation,
+            DevicePairingKinds,
+            DevicePairingProtectionLevel,
+            DevicePairingResultStatus,
+        )
+
+        address_value = int(record.address.replace(":", "").replace("-", ""), 16)
+        requester = await BluetoothLEDevice.from_bluetooth_address_async(address_value)
+        if requester is None:
+            raise RuntimeError("Windows 找不到该蓝牙设备，请重新扫描后再配对。")
+
+        pending_requests: list[concurrent.futures.Future] = []
+        pairing_token = None
+        custom_pairing = None
+        try:
+            device_information = await DeviceInformation.create_from_id_async(
+                requester.device_information.id
+            )
+            if device_information.pairing.is_paired:
+                return
+            if not device_information.pairing.can_pair:
+                raise RuntimeError("设备不支持配对。")
+
+            ceremonies = (
+                DevicePairingKinds.CONFIRM_ONLY
+                | DevicePairingKinds.DISPLAY_PIN
+                | DevicePairingKinds.PROVIDE_PIN
+                | DevicePairingKinds.CONFIRM_PIN_MATCH
+            )
+            custom_pairing = device_information.pairing.custom
+            loop = asyncio.get_running_loop()
+
+            def handle_pairing_requested(_sender, args) -> None:
+                if args.pairing_kind == DevicePairingKinds.CONFIRM_ONLY:
+                    args.accept()
+                    return
+                if args.pairing_kind == DevicePairingKinds.DISPLAY_PIN:
+                    args.accept()
+                    self.pairing_prompt.emit(
+                        PairingPrompt(
+                            device_name=record.name,
+                            address=record.address,
+                            kind="display_pin",
+                            pin=str(args.pin),
+                        )
+                    )
+                    return
+
+                deferral = args.get_deferral()
+                pending_requests.append(
+                    asyncio.run_coroutine_threadsafe(
+                        self._handle_pairing_request(record, args, deferral),
+                        loop,
+                    )
+                )
+
+            self._pairing_prompt_errors.pop(record.address, None)
+            pairing_token = custom_pairing.add_pairing_requested(handle_pairing_requested)
+
+            pairing_result = None
+            for protection_level in (
+                DevicePairingProtectionLevel.ENCRYPTION_AND_AUTHENTICATION,
+                DevicePairingProtectionLevel.ENCRYPTION,
+            ):
+                pairing_result = await custom_pairing.pair_with_protection_level_async(
+                    ceremonies,
+                    protection_level,
+                )
+                if (
+                    pairing_result.status
+                    != DevicePairingResultStatus.PROTECTION_LEVEL_COULD_NOT_BE_MET
+                ):
+                    break
+            else:
+                pairing_result = await custom_pairing.pair_async(ceremonies)
+
+            if pairing_result.status not in (
+                DevicePairingResultStatus.PAIRED,
+                DevicePairingResultStatus.ALREADY_PAIRED,
+            ):
+                prompt_error = self._pairing_prompt_errors.pop(record.address, "")
+                if prompt_error:
+                    raise RuntimeError(prompt_error)
+                raise RuntimeError(f"Windows 配对未成功: {pairing_result.status.name}")
+        finally:
+            if custom_pairing is not None and pairing_token is not None:
+                custom_pairing.remove_pairing_requested(pairing_token)
+            for request in pending_requests:
+                if not request.done():
+                    request.cancel()
+            self._pairing_prompt_errors.pop(record.address, None)
+            requester.close()
+
+    async def _handle_pairing_request(self, record, args, deferral) -> None:
+        from winrt.windows.devices.enumeration import DevicePairingKinds
+
+        try:
+            if args.pairing_kind == DevicePairingKinds.CONFIRM_ONLY:
+                args.accept()
+                return
+
+            if args.pairing_kind == DevicePairingKinds.DISPLAY_PIN:
+                args.accept()
+                self.pairing_prompt.emit(
+                    PairingPrompt(
+                        device_name=record.name,
+                        address=record.address,
+                        kind="display_pin",
+                        pin=str(args.pin),
+                    )
+                )
+                return
+
+            response: concurrent.futures.Future = concurrent.futures.Future()
+            if args.pairing_kind == DevicePairingKinds.PROVIDE_PIN:
+                prompt = PairingPrompt(
+                    device_name=record.name,
+                    address=record.address,
+                    kind="provide_pin",
+                    response=response,
+                )
+            elif args.pairing_kind == DevicePairingKinds.CONFIRM_PIN_MATCH:
+                prompt = PairingPrompt(
+                    device_name=record.name,
+                    address=record.address,
+                    kind="confirm_pin_match",
+                    pin=str(args.pin),
+                    response=response,
+                )
+            else:
+                self._pairing_prompt_errors[record.address] = "设备请求了不支持的配对方式。"
+                return
+
+            self.pairing_prompt.emit(prompt)
+            try:
+                user_response = await asyncio.wait_for(
+                    asyncio.wrap_future(response),
+                    timeout=90.0,
+                )
+            except TimeoutError:
+                self._pairing_prompt_errors[record.address] = "Passkey 输入或确认超时。"
+                return
+
+            if args.pairing_kind == DevicePairingKinds.PROVIDE_PIN:
+                pin = str(user_response or "").strip()
+                if not pin:
+                    self._pairing_prompt_errors[record.address] = "已取消 Passkey 输入。"
+                    return
+                args.accept_with_pin(pin)
+                return
+
+            if user_response is True:
+                args.accept()
+            else:
+                self._pairing_prompt_errors[record.address] = "已取消 Passkey 确认。"
+        except Exception as exc:
+            self._pairing_prompt_errors[record.address] = f"处理 Passkey 时出错: {exc}"
+        finally:
+            deferral.complete()
+
+    async def _unpair(self, address: str) -> None:
+        if address in self._pairing_addresses:
+            return
+
+        record = self._resolve_record(address)
+        if record is None:
+            self.error_occurred.emit("设备不存在，请先重新扫描。")
+            return
+
+        self._pairing_addresses.add(address)
+        active_client = self._client
+        is_active = (
+            active_client is not None
+            and self._connected_device is not None
+            and self._connected_device.address == address
+        )
+        temporary_client: BleakClient | None = None
+        try:
+            if is_active:
+                self._intentional_disconnect = True
+                await active_client.unpair()
+                if active_client.is_connected:
+                    await active_client.disconnect()
+            else:
+                target = record.device if record.device is not None else record.address
+                temporary_client = BleakClient(target, timeout=30.0)
+                await temporary_client.unpair()
+
+            self._set_pairing_state(address, False)
+            if is_active:
+                self._clear_connection_state()
+
+            message = f"[{self._now()}] 已删除 {record.name} 的配对"
+            self.pairing_changed.emit(address, False, message)
+            self.status_changed.emit(message)
+            self.log_message.emit(
+                f"[{self._now()}] 已删除设备配对: {record.name} ({record.address})",
+                "sys",
+            )
+            if is_active:
+                self.disconnected.emit(True)
+        except Exception as exc:
+            self.error_occurred.emit(f"删除配对失败: {exc}")
+        finally:
+            self._intentional_disconnect = False
+            if temporary_client is not None:
+                try:
+                    if temporary_client.is_connected:
+                        await temporary_client.disconnect()
+                except Exception:
+                    pass
+            self._pairing_addresses.discard(address)
+
+    async def _disconnect(self, emit_signal: bool, user_requested: bool) -> None:
+        client = self._client
+        notify_char = self._notify_char
+        had_client = client is not None or self._is_connected
+
+        if client is None:
+            self._clear_connection_state()
+            if emit_signal and had_client:
+                self.status_changed.emit(f"[{self._now()}] 蓝牙断开。")
+                self.disconnected.emit(user_requested)
+            return
+
+        self._intentional_disconnect = True
+        try:
+            if notify_char is not None and client.is_connected:
+                try:
+                    await client.stop_notify(notify_char)
+                except Exception:
+                    pass
+            if client.is_connected:
+                await client.disconnect()
+        except Exception:
+            pass
+        finally:
+            self._intentional_disconnect = False
+            self._clear_connection_state()
+
+        if emit_signal and had_client:
+            self.status_changed.emit(f"[{self._now()}] 蓝牙断开。")
+            self.disconnected.emit(user_requested)
+
+    def _handle_client_disconnected(self, client: BleakClient) -> None:
+        if self._client is not client:
+            return
+        if self._intentional_disconnect or self._shutting_down:
+            return
+        self._clear_connection_state()
+        self.status_changed.emit(f"[{self._now()}] 蓝牙断开，可点击重连。")
+        self.disconnected.emit(False)
+
+    async def _send(self, payload: bytes, log_options: TxLogOptions) -> None:
+        client = self._client
+        write_char = self._write_char
+
+        if client is None or write_char is None or not client.is_connected:
+            self.error_occurred.emit("当前没有已连接设备。")
+            return
+
+        response = "write" in set(write_char.properties)
+        try:
+            self.log_message.emit(format_tx_log(payload, self._now(), log_options), "tx")
+            await client.write_gatt_char(write_char, payload, response=response)
+        except Exception as exc:
+            self.error_occurred.emit(f"发送失败: {exc}")
+
+    def _handle_notification(self, _sender, data: bytearray) -> None:
+        message = format_rx_log(bytes(data), self._now(), self._log_options)
+        self.log_message.emit(message, "rx")
+
+    def _resolve_record(self, address: str) -> DeviceRecord | None:
+        if address in self._devices:
+            return self._devices[address]
+        if self._last_device is not None and self._last_device.address == address:
+            return self._last_device
+        return None
+
+    def _set_pairing_state(self, address: str, paired: bool) -> None:
+        records = (
+            self._devices.get(address),
+            self._connected_device,
+            self._last_device,
+        )
+        for record in records:
+            if record is not None and record.address == address:
+                record.paired = paired
+
+    @staticmethod
+    async def _read_pairing_state(record: DeviceRecord) -> bool:
+        if sys.platform != "win32":
+            return record.paired
+
+        requester = None
+        try:
+            from winrt.windows.devices.bluetooth import BluetoothLEDevice
+
+            address_value = int(record.address.replace(":", "").replace("-", ""), 16)
+            requester = await BluetoothLEDevice.from_bluetooth_address_async(address_value)
+            if requester is None:
+                return record.paired
+            return bool(requester.device_information.pairing.is_paired)
+        except Exception:
+            return record.paired
+        finally:
+            if requester is not None:
+                requester.close()
+
+    def _clear_connection_state(self) -> None:
+        self._client = None
+        self._connected_device = None
+        self._write_char = None
+        self._notify_char = None
+        self._is_connected = False
+
+    @staticmethod
+    def _collect_characteristics(services) -> list:
+        if not services:
+            return []
+        service_values = services.services.values() if hasattr(services, "services") else services
+        characteristics = []
+        for service in service_values:
+            characteristics.extend(service.characteristics)
+        return characteristics
+
+    @staticmethod
+    def _describe_characteristics(characteristics) -> str:
+        if not characteristics:
+            return "无"
+        descriptions = []
+        for char in characteristics:
+            properties = ",".join(sorted(set(char.properties))) or "无属性"
+            descriptions.append(f"{char.uuid}({properties})")
+        text = "; ".join(descriptions)
+        return text if len(text) <= 600 else f"{text[:597]}..."
+
+    @staticmethod
+    def _pick_write_characteristic(characteristics):
+        preferred = ["6e400002", "fff2", "ffe1", "ff02"]
+        for fragment in preferred:
+            for char in characteristics:
+                props = set(char.properties)
+                if fragment in char.uuid.lower() and (
+                    "write" in props or "write-without-response" in props
+                ):
+                    return char
+        for char in characteristics:
+            if "write" in set(char.properties):
+                return char
+        for char in characteristics:
+            if "write-without-response" in set(char.properties):
+                return char
+        return None
+
+    @staticmethod
+    def _pick_notify_characteristic(characteristics):
+        preferred = ["6e400003", "fff1", "ffe1", "ff01"]
+        for fragment in preferred:
+            for char in characteristics:
+                props = set(char.properties)
+                if fragment in char.uuid.lower() and (
+                    "notify" in props or "indicate" in props
+                ):
+                    return char
+        for char in characteristics:
+            if "notify" in set(char.properties):
+                return char
+        for char in characteristics:
+            if "indicate" in set(char.properties):
+                return char
+        return None
+
+    @staticmethod
+    def _now() -> str:
+        return current_time_text()
+
+    def shutdown(self) -> None:
+        if self._shutting_down or self._loop.is_closed():
+            return
+
+        self._shutting_down = True
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._disconnect(emit_signal=False, user_requested=True),
+                self._loop,
+            )
+            future.result(timeout=5)
+        except Exception:
+            pass
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=2)
+        if not self._thread.is_alive() and not self._loop.is_closed():
+            self._loop.close()
+
+
+class HomePage(QWidget):
+    def __init__(
+        self,
+        on_open_project: Callable[[str], None],
+        on_add_project: Callable[[], None],
+        on_export_projects: Callable[[], None],
+        on_edit_project: Callable[[str], None],
+        on_delete_project: Callable[[str], None],
+        projects_file: Path,
+    ) -> None:
+        super().__init__()
+        self.setObjectName("pageRoot")
+        self._on_open_project = on_open_project
+        self._on_edit_project = on_edit_project
+        self._on_delete_project = on_delete_project
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(32, 32, 32, 32)
+        layout.setSpacing(8)
+
+        title = QLabel(APP_DISPLAY_NAME)
+        title.setObjectName("titleLabel")
+        subtitle = QLabel("选择项目后进入设备扫描与连接流程，可按名称或 MAC 规则筛选设备。")
+        subtitle.setObjectName("subTitleLabel")
+
+        card = QFrame()
+        card.setObjectName("card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(24, 24, 24, 24)
+        card_layout.setSpacing(12)
+
+        self.projects_layout = QVBoxLayout()
+        self.projects_layout.setSpacing(12)
+        card_layout.addLayout(self.projects_layout)
+
+        actions = QHBoxLayout()
+        add_button = QPushButton("新增项目")
+        add_button.setObjectName("accentButton")
+        add_button.clicked.connect(on_add_project)
+
+        export_button = QPushButton("导出项目配置")
+        export_button.setObjectName("secondaryButton")
+        export_button.clicked.connect(on_export_projects)
+
+        actions.addWidget(add_button)
+        actions.addWidget(export_button)
+        actions.addStretch()
+        card_layout.addLayout(actions)
+
+        self.hint = QLabel(f"项目配置文件: {projects_file}")
+        self.hint.setObjectName("hintLabel")
+        self.hint.setWordWrap(True)
+
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        layout.addSpacing(14)
+        layout.addWidget(card)
+        layout.addSpacing(4)
+        layout.addWidget(self.hint)
+        layout.addStretch()
+
+    def set_projects(self, projects: list[ProjectConfig]) -> None:
+        while self.projects_layout.count():
+            item = self.projects_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        if not projects:
+            empty = QLabel("没有可用项目，请点击“新增项目”。")
+            empty.setObjectName("hintLabel")
+            self.projects_layout.addWidget(empty)
+            return
+
+        for project in projects:
+            row = QFrame()
+            row.setObjectName("rowCard")
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(14, 14, 14, 14)
+            row_layout.setSpacing(12)
+
+            info_layout = QVBoxLayout()
+            info_layout.setSpacing(4)
+            name_label = QLabel(f"项目 {project.name}")
+            name_label.setObjectName("deviceNameLabel")
+            rule_label = QLabel(project.match_summary())
+            rule_label.setObjectName("rowHintLabel")
+            info_layout.addWidget(name_label)
+            info_layout.addWidget(rule_label)
+
+            enter_button = QPushButton("进入")
+            enter_button.setObjectName("accentButton")
+            enter_button.clicked.connect(
+                lambda _checked=False, name=project.name: self._on_open_project(name)
+            )
+
+            edit_button = QPushButton("编辑")
+            edit_button.setObjectName("secondaryButton")
+            edit_button.clicked.connect(
+                lambda _checked=False, name=project.name: self._on_edit_project(name)
+            )
+
+            delete_button = QPushButton("删除")
+            delete_button.setObjectName("dangerButton")
+            delete_button.setEnabled(project.name not in {"DE26", "TEST"})
+            delete_button.clicked.connect(
+                lambda _checked=False, name=project.name: self._on_delete_project(name)
+            )
+
+            row_layout.addLayout(info_layout, 1)
+            row_layout.addWidget(enter_button)
+            row_layout.addWidget(edit_button)
+            row_layout.addWidget(delete_button)
+            self.projects_layout.addWidget(row)
+
+
+class ProjectDialog(QDialog):
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        project: ProjectConfig | None = None,
+        existing_names: set[str] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("appDialog")
+        self._existing_names = existing_names or set()
+        self.setWindowTitle("项目配置")
+        self.resize(420, 220)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("例如 DE26")
+
+        self.match_type_box = QComboBox()
+        for match_type, label in MATCH_TYPE_LABELS.items():
+            self.match_type_box.addItem(label, match_type)
+        self.match_type_box.currentIndexChanged.connect(self._update_match_hint)
+
+        self.match_value_input = QLineEdit()
+        self.match_value_input.setPlaceholderText("例如 TLG、D26、AA:BB 或 AA:BB:CC")
+
+        self.match_hint = QLabel("")
+        self.match_hint.setObjectName("hintLabel")
+        self.match_hint.setWordWrap(True)
+
+        form.addRow("项目名称", self.name_input)
+        form.addRow("匹配方式", self.match_type_box)
+        form.addRow("匹配内容", self.match_value_input)
+        form.addRow("", self.match_hint)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        if project is not None:
+            self.name_input.setText(project.name)
+            index = self.match_type_box.findData(project.match_type)
+            if index >= 0:
+                self.match_type_box.setCurrentIndex(index)
+            self.match_value_input.setText(project.match_value)
+
+        self._update_match_hint()
+
+    def project_config(self) -> ProjectConfig:
+        return ProjectConfig(
+            name=self.name_input.text(),
+            match_type=self.match_type_box.currentData(),
+            match_value=self.match_value_input.text(),
+        ).normalized()
+
+    def _update_match_hint(self) -> None:
+        match_type = self.match_type_box.currentData()
+        self.match_value_input.setEnabled(match_type != MATCH_TYPE_ALL)
+        if match_type == MATCH_TYPE_NAME_PREFIX:
+            self.match_hint.setText("只显示蓝牙名称以该内容开头的设备，例如 TLG。")
+        elif match_type == MATCH_TYPE_NAME_CONTAINS:
+            self.match_hint.setText("只显示蓝牙名称中包含该内容的设备，例如 26 或 SENSOR。")
+        elif match_type == MATCH_TYPE_MAC_CONTAINS:
+            self.match_hint.setText("只显示 MAC 地址中包含该片段的设备，例如 AA:BB 或 AA:BB:CC。")
+        else:
+            self.match_hint.setText("不筛选名称或 MAC，显示扫描到的所有 BLE 设备。")
+
+    def _validate_and_accept(self) -> None:
+        config = self.project_config()
+        try:
+            config.validate()
+        except ValueError as exc:
+            QMessageBox.warning(self, "项目配置", str(exc))
+            return
+
+        if config.name in self._existing_names:
+            QMessageBox.warning(self, "项目配置", f"项目“{config.name}”已存在。")
+            return
+
+        self.accept()
+
+
+class ScanPage(QWidget):
+    def __init__(
+        self,
+        on_back,
+        on_scan,
+        on_connect,
+        on_pair,
+        on_unpair,
+        on_disconnect,
+    ) -> None:
+        super().__init__()
+        self.setObjectName("pageRoot")
+        self._on_connect = on_connect
+        self._on_pair = on_pair
+        self._on_unpair = on_unpair
+        self._on_disconnect = on_disconnect
+        self._empty_text = "没有扫描到设备。"
+        self._devices: list[DeviceRecord] = []
+        self._connected_address: str | None = None
+        self._busy_action: str | None = None
+        self._busy_address: str | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 28, 28, 28)
+        layout.setSpacing(14)
+
+        top_bar = QHBoxLayout()
+        back_button = QPushButton("返回首页")
+        back_button.setObjectName("secondaryButton")
+        back_button.clicked.connect(on_back)
+
+        self.title_label = QLabel("项目 DE26")
+        self.title_label.setObjectName("sectionLabel")
+
+        self.scan_button = QPushButton("扫描设备")
+        self.scan_button.setObjectName("accentButton")
+        self.scan_button.clicked.connect(on_scan)
+
+        top_bar.addWidget(back_button)
+        top_bar.addSpacing(10)
+        top_bar.addWidget(self.title_label)
+        top_bar.addStretch()
+        top_bar.addWidget(self.scan_button)
+
+        self.status_label = QLabel("点击“扫描设备”开始查找 TLG 开头的 DE26 设备。")
+        self.status_label.setObjectName("subTitleLabel")
+        self.status_label.setWordWrap(True)
+
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setObjectName("deviceScroll")
+
+        self.device_container = QWidget()
+        self.device_layout = QVBoxLayout(self.device_container)
+        self.device_layout.setContentsMargins(12, 12, 12, 12)
+        self.device_layout.setSpacing(12)
+        self.scroll_area.setWidget(self.device_container)
+
+        layout.addLayout(top_bar)
+        layout.addWidget(self.status_label)
+        layout.addWidget(self.scroll_area, 1)
+
+        self.show_devices([])
+
+    def set_project_info(self, title: str, status_text: str, empty_text: str) -> None:
+        self.title_label.setText(title)
+        self.status_label.setText(status_text)
+        self._empty_text = empty_text
+
+    def set_status(self, text: str) -> None:
+        self.status_label.setText(text)
+
+    def set_scanning(self, scanning: bool) -> None:
+        self.scan_button.setEnabled(self._busy_action is None)
+        self.scan_button.setText("停止扫描" if scanning else "扫描设备")
+
+    @property
+    def busy_operation(self) -> tuple[str | None, str | None]:
+        return self._busy_action, self._busy_address
+
+    def begin_device_operation(self, action: str, address: str) -> bool:
+        if self._busy_action is not None:
+            return False
+        if action not in {"connect", "pair"}:
+            raise ValueError(f"Unsupported device operation: {action}")
+        self._busy_action = action
+        self._busy_address = address
+        self.scan_button.setEnabled(False)
+        self._render_devices()
+        return True
+
+    def finish_device_operation(
+        self,
+        action: str | None = None,
+        address: str | None = None,
+    ) -> bool:
+        if self._busy_action is None:
+            return False
+        if action is not None and action != self._busy_action:
+            return False
+        if address is not None and address != self._busy_address:
+            return False
+        self._busy_action = None
+        self._busy_address = None
+        self.scan_button.setEnabled(True)
+        self._render_devices()
+        return True
+
+    def set_connected_address(self, address: str | None) -> None:
+        if self._connected_address == address:
+            return
+        self._connected_address = address
+        self._render_devices()
+
+    def set_pairing_state(self, address: str, paired: bool) -> None:
+        for device in self._devices:
+            if device.address == address:
+                device.paired = paired
+                break
+        self._render_devices()
+
+    def _clear_device_rows(self) -> None:
+        while self.device_layout.count():
+            item = self.device_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def show_devices(self, devices: list[DeviceRecord]) -> None:
+        self._devices = list(devices)
+        self._render_devices()
+
+    def _render_devices(self) -> None:
+        self._clear_device_rows()
+
+        if not self._devices:
+            empty = QLabel(self._empty_text)
+            empty.setObjectName("hintLabel")
+            empty.setAlignment(Qt.AlignCenter)
+            self.device_layout.addWidget(empty)
+            self.device_layout.addStretch()
+            return
+
+        for device in self._devices:
+            row = QFrame()
+            row.setObjectName("rowCard")
+
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(14, 14, 14, 14)
+            row_layout.setSpacing(12)
+
+            info_layout = QVBoxLayout()
+            info_layout.setSpacing(4)
+
+            name_label = QLabel(device.name)
+            name_label.setObjectName("deviceNameLabel")
+            connection_text = "已连接" if device.address == self._connected_address else "未连接"
+            pairing_text = "已配对" if device.paired else "未配对"
+            meta_label = QLabel(
+                f"地址: {device.address}    RSSI: {device.rssi}    "
+                f"状态: {connection_text}    配对: {pairing_text}"
+            )
+            meta_label.setObjectName("rowHintLabel")
+
+            info_layout.addWidget(name_label)
+            info_layout.addWidget(meta_label)
+
+            pairing_busy = (
+                self._busy_action == "pair" and self._busy_address == device.address
+            )
+            pairing_button = QPushButton(
+                "正在配对..." if pairing_busy else "删除配对" if device.paired else "配对"
+            )
+            pairing_button.setObjectName("busyButton" if pairing_busy else "secondaryButton")
+            if device.paired:
+                pairing_button.clicked.connect(
+                    lambda _checked=False, addr=device.address: self._on_unpair(addr)
+                )
+            else:
+                pairing_button.clicked.connect(
+                    lambda _checked=False, addr=device.address: self._on_pair(addr)
+                )
+            pairing_button.setEnabled(self._busy_action is None)
+
+            connected = device.address == self._connected_address
+            connecting_busy = (
+                self._busy_action == "connect" and self._busy_address == device.address
+            )
+            connect_button = QPushButton(
+                "正在连接..." if connecting_busy else "断开连接" if connected else "连接"
+            )
+            connect_button.setObjectName(
+                "busyButton" if connecting_busy else "secondaryButton" if connected else "accentButton"
+            )
+            if connected:
+                connect_button.clicked.connect(self._on_disconnect)
+            else:
+                connect_button.clicked.connect(
+                    lambda _checked=False, addr=device.address: self._on_connect(addr)
+                )
+            connect_button.setEnabled(self._busy_action is None)
+
+            row_layout.addLayout(info_layout, 1)
+            row_layout.addWidget(pairing_button)
+            row_layout.addWidget(connect_button)
+
+            self.device_layout.addWidget(row)
+
+        self.device_layout.addStretch()
+
+
+class CommandRow(QFrame):
+    def __init__(
+        self,
+        dispatch_payload: Callable[[bytes, bool], bool],
+        on_remove: Callable[["CommandRow"], None],
+        config: CommandConfig | None = None,
+    ) -> None:
+        super().__init__()
+        self._dispatch_payload = dispatch_payload
+        self._on_remove = on_remove
+        self._connected = False
+        self.setObjectName("commandRow")
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._handle_timer_timeout)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        command_line = QHBoxLayout()
+        command_line.setSpacing(4)
+
+        self.mode_box = QComboBox()
+        self.mode_box.addItems(SEND_MODES)
+        self.mode_box.setProperty("compact", True)
+        self.mode_box.setFixedWidth(84)
+        self.mode_box.setFixedHeight(28)
+        self.mode_box.setCurrentText("字符串")
+
+        self.content_input = QLineEdit()
+        self.content_input.setObjectName("commandInput")
+        self.content_input.setPlaceholderText("命令内容")
+        self.content_input.setProperty("compact", True)
+        self.content_input.setFixedHeight(28)
+
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(1, 86_400_000)
+        self.interval_spin.setValue(1000)
+        self.interval_spin.setSuffix(" ms")
+        self.interval_spin.setSingleStep(100)
+        self.interval_spin.setProperty("compact", True)
+        self.interval_spin.setFixedWidth(88)
+        self.interval_spin.setFixedHeight(28)
+
+        self.send_button = QPushButton("发送")
+        self.send_button.setObjectName("accentButton")
+        self.send_button.setProperty("compact", True)
+        self.send_button.setFixedSize(50, 28)
+        self.send_button.clicked.connect(self._handle_send)
+
+        self.timer_button = QPushButton("定时发送")
+        self.timer_button.setObjectName("secondaryButton")
+        self.timer_button.setProperty("compact", True)
+        self.timer_button.setFixedSize(76, 28)
+        self.timer_button.clicked.connect(self._toggle_timer)
+
+        self.delete_button = QPushButton("删除")
+        self.delete_button.setObjectName("dangerButton")
+        self.delete_button.setProperty("compact", True)
+        self.delete_button.setFixedSize(50, 28)
+        self.delete_button.clicked.connect(lambda: self._on_remove(self))
+
+        command_line.addWidget(self.mode_box)
+        command_line.addWidget(self.content_input, 1)
+        command_line.addWidget(self.interval_spin)
+        command_line.addWidget(self.send_button)
+        command_line.addWidget(self.timer_button)
+        command_line.addWidget(self.delete_button)
+
+        layout.addLayout(command_line)
+
+        if isinstance(config, CommandConfig):
+            self.load_config(config)
+        self.set_connected(False)
+
+    def load_config(self, config: CommandConfig) -> None:
+        if config.mode in SEND_MODES:
+            self.mode_box.setCurrentText(config.mode)
+        self.interval_spin.setValue(max(1, config.interval_ms))
+        self.content_input.setText(config.content)
+
+    def to_config(self) -> CommandConfig:
+        return CommandConfig(
+            mode=self.mode_box.currentText(),
+            interval_ms=self.interval_spin.value(),
+            content=self.content_input.text(),
+        )
+
+    def set_connected(self, connected: bool) -> None:
+        self._connected = connected
+        if not connected:
+            self.stop_timer()
+        self.send_button.setEnabled(connected)
+        self.timer_button.setEnabled(connected)
+
+    def stop_timer(self) -> None:
+        if self.timer.isActive():
+            self.timer.stop()
+        self.timer_button.setText("定时发送")
+        self.timer_button.setFixedWidth(76)
+        self._set_timer_button_active(False)
+
+    def _toggle_timer(self) -> None:
+        if self.timer.isActive():
+            self.stop_timer()
+            return
+
+        if not self._connected:
+            return
+
+        payload = self._build_payload(show_error=True)
+        if payload is None:
+            return
+
+        self.timer.start(self.interval_spin.value())
+        self.timer_button.setText("停止定时")
+        self.timer_button.setFixedWidth(76)
+        self._set_timer_button_active(True)
+
+    def _set_timer_button_active(self, active: bool) -> None:
+        self.timer_button.setProperty("timerActive", active)
+        self.timer_button.style().unpolish(self.timer_button)
+        self.timer_button.style().polish(self.timer_button)
+        self.timer_button.update()
+
+    def _handle_send(self) -> None:
+        payload = self._build_payload(show_error=True)
+        if payload is None:
+            return
+        self._dispatch_payload(payload, False)
+
+    def _handle_timer_timeout(self) -> None:
+        payload = self._build_payload(show_error=False)
+        if payload is None or not self._dispatch_payload(payload, True):
+            self.stop_timer()
+
+    def _build_payload(self, show_error: bool) -> bytes | None:
+        try:
+            return parse_payload(self.mode_box.currentText(), self.content_input.text())
+        except ValueError as exc:
+            if show_error:
+                QMessageBox.critical(self, "命令发送", str(exc))
+            return None
+
+
+class TerminalPage(QWidget):
+    def __init__(
+        self,
+        on_back,
+        on_manual_send,
+        on_reconnect,
+        on_pair,
+        on_unpair,
+        on_clear_log_cache,
+        on_save_rx_toggled,
+        dispatch_payload: Callable[[bytes, bool], bool],
+        on_import_commands,
+        on_export_commands,
+    ) -> None:
+        super().__init__()
+        self.setObjectName("pageRoot")
+        self._dispatch_payload = dispatch_payload
+        self.command_rows: list[CommandRow] = []
+        self._log_entries: list[LogEntry] = []
+        self._visible_log_bytes = 0
+        self._connected_state = False
+        self._connected_name = ""
+        self._connected_address = ""
+        self._connected_rssi = "--"
+        self._paired_state = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(10)
+
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
+        self.back_button = QPushButton("断开并返回")
+        self.back_button.setObjectName("secondaryButton")
+        self.back_button.clicked.connect(on_back)
+
+        self.device_label = QLabel("未连接设备")
+        self.device_label.setObjectName("sectionLabel")
+
+        self.save_rx_checkbox = QCheckBox("保存收到日志")
+        self.save_rx_checkbox.setObjectName("saveCheckBox")
+        self.save_rx_checkbox.toggled.connect(on_save_rx_toggled)
+
+        self.clear_log_button = QPushButton("清空缓存")
+        self.clear_log_button.setObjectName("secondaryButton")
+        self.clear_log_button.setProperty("compact", True)
+        self.clear_log_button.setFixedHeight(28)
+        self.clear_log_button.clicked.connect(on_clear_log_cache)
+
+        self.reconnect_button = QPushButton("重连")
+        self.reconnect_button.setObjectName("accentButton")
+        self.reconnect_button.clicked.connect(on_reconnect)
+
+        self.pair_button = QPushButton("配对")
+        self.pair_button.setObjectName("secondaryButton")
+        self.pair_button.setProperty("compact", True)
+        self.pair_button.setFixedHeight(28)
+        self.pair_button.clicked.connect(on_pair)
+
+        self.unpair_button = QPushButton("删除配对")
+        self.unpair_button.setObjectName("dangerButton")
+        self.unpair_button.setProperty("compact", True)
+        self.unpair_button.setFixedHeight(28)
+        self.unpair_button.clicked.connect(on_unpair)
+
+        top_bar.addWidget(self.back_button)
+        top_bar.addSpacing(10)
+        top_bar.addWidget(self.device_label)
+        top_bar.addStretch()
+        top_bar.addWidget(self.clear_log_button)
+        top_bar.addWidget(self.save_rx_checkbox)
+        top_bar.addWidget(self.pair_button)
+        top_bar.addWidget(self.unpair_button)
+        top_bar.addWidget(self.reconnect_button)
+
+        self.uuid_label = QLabel("")
+        self.uuid_label.setObjectName("subTitleLabel")
+        self.uuid_label.setWordWrap(True)
+
+        self.status_label = QLabel("连接成功后可收发数据。")
+        self.status_label.setObjectName("subTitleLabel")
+        self.status_label.setWordWrap(True)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(10)
+
+        self.log_output = QPlainTextEdit()
+        self.log_output.setObjectName("logOutput")
+        self.log_output.setReadOnly(True)
+
+        send_card = QFrame()
+        send_card.setObjectName("card")
+        send_layout = QVBoxLayout(send_card)
+        send_layout.setContentsMargins(14, 14, 14, 14)
+        send_layout.setSpacing(8)
+
+        mode_row = QHBoxLayout()
+        mode_label = QLabel("发送模式")
+        mode_label.setObjectName("fieldLabel")
+
+        self.mode_box = QComboBox()
+        self.mode_box.addItems(SEND_MODES)
+        self.mode_box.setCurrentText("字符串")
+        self.mode_box.setFixedHeight(28)
+        self.mode_box.setToolTip(r"字符串模式支持 \r \n \t \xAA 这类转义")
+
+        self.show_timestamp_checkbox = QCheckBox("时间")
+        self.show_hex_checkbox = QCheckBox("HEX")
+        self.show_utf8_checkbox = QCheckBox("UTF-8")
+        for checkbox in (
+            self.show_timestamp_checkbox,
+            self.show_hex_checkbox,
+            self.show_utf8_checkbox,
+        ):
+            checkbox.setObjectName("globalLogOptionCheckBox")
+            checkbox.setChecked(True)
+
+        mode_row.addWidget(mode_label)
+        mode_row.addWidget(self.mode_box)
+        mode_row.addSpacing(12)
+        mode_row.addWidget(self.show_timestamp_checkbox)
+        mode_row.addWidget(self.show_hex_checkbox)
+        mode_row.addWidget(self.show_utf8_checkbox)
+        mode_row.addStretch()
+
+        self.input_box = QTextEdit()
+        self.input_box.setObjectName("inputBox")
+        self.input_box.setFixedHeight(72)
+
+        self.manual_send_button = QPushButton("发送")
+        self.manual_send_button.setObjectName("accentButton")
+        self.manual_send_button.clicked.connect(on_manual_send)
+
+        send_layout.addLayout(mode_row)
+        send_layout.addWidget(self.input_box)
+        send_layout.addWidget(self.manual_send_button, alignment=Qt.AlignRight)
+
+        left_layout.addWidget(self.log_output, 1)
+        left_layout.addWidget(send_card)
+
+        right_panel = QFrame()
+        right_panel.setObjectName("card")
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(12, 12, 12, 12)
+        right_layout.setSpacing(6)
+
+        command_title_row = QHBoxLayout()
+        command_title_row.setSpacing(4)
+        command_title = QLabel("自定义命令")
+        command_title.setObjectName("fieldLabel")
+
+        self.add_button = QPushButton("新增")
+        self.add_button.setObjectName("secondaryButton")
+        self.add_button.setProperty("compact", True)
+        self.add_button.setFixedHeight(28)
+        self.add_button.clicked.connect(self.handle_add_command_row)
+
+        self.import_button = QPushButton("导入")
+        self.import_button.setObjectName("secondaryButton")
+        self.import_button.setProperty("compact", True)
+        self.import_button.setFixedHeight(28)
+        self.import_button.clicked.connect(on_import_commands)
+
+        self.export_button = QPushButton("导出")
+        self.export_button.setObjectName("secondaryButton")
+        self.export_button.setProperty("compact", True)
+        self.export_button.setFixedHeight(28)
+        self.export_button.clicked.connect(on_export_commands)
+
+        command_title_row.addWidget(command_title)
+        command_title_row.addStretch()
+        command_title_row.addWidget(self.add_button)
+        command_title_row.addWidget(self.import_button)
+        command_title_row.addWidget(self.export_button)
+
+        command_hint = QLabel(f"文件: {COMMANDS_FILE_NAME}")
+        command_hint.setObjectName("hintLabel")
+
+        self.command_scroll = QScrollArea()
+        self.command_scroll.setWidgetResizable(True)
+        self.command_scroll.setObjectName("deviceScroll")
+
+        self.command_container = QWidget()
+        self.command_layout = QVBoxLayout(self.command_container)
+        self.command_layout.setContentsMargins(0, 0, 0, 0)
+        self.command_layout.setSpacing(4)
+        self.command_layout.addStretch()
+        self.command_scroll.setWidget(self.command_container)
+
+        right_layout.addLayout(command_title_row)
+        right_layout.addWidget(command_hint)
+        right_layout.addWidget(self.command_scroll, 1)
+
+        self.splitter.addWidget(left_panel)
+        self.splitter.addWidget(right_panel)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        self.splitter.setSizes([660, 360])
+
+        layout.addLayout(top_bar)
+        layout.addWidget(self.uuid_label)
+        layout.addWidget(self.status_label)
+        layout.addWidget(self.splitter, 1)
+
+        self.add_command_row()
+        self.set_pairing_state(False, has_device=False)
+        self.set_connection_state(False, can_reconnect=False)
+
+    def set_connection_info(self, record: DeviceRecord, write_uuid: str, notify_uuid: str) -> None:
+        self._connected_name = record.name
+        self._connected_address = record.address
+        self._connected_rssi = record.rssi
+        self.set_pairing_state(record.paired, has_device=True)
+        self._refresh_device_label()
+        self.uuid_label.setText(f"写特征: {write_uuid}    通知特征: {notify_uuid}")
+
+    def update_connected_rssi(self, rssi: str) -> None:
+        self._connected_rssi = rssi
+        self._refresh_device_label()
+
+    def _refresh_device_label(self) -> None:
+        if not self._connected_address:
+            self.device_label.setText("未连接设备")
+            return
+        self.device_label.setText(
+            f"{self._connected_name}  |  {self._connected_address}  |  "
+            f"RSSI: {self._connected_rssi}  |  {'已配对' if self._paired_state else '未配对'}"
+        )
+
+    @property
+    def current_address(self) -> str:
+        return self._connected_address
+
+    def set_pairing_state(self, paired: bool, has_device: bool = True) -> None:
+        self._paired_state = paired
+        self.pair_button.setEnabled(has_device and not paired)
+        self.unpair_button.setEnabled(has_device and paired)
+        self._refresh_device_label()
+
+    def set_status(self, text: str) -> None:
+        self.status_label.setText(text)
+
+    def set_connection_state(self, connected: bool, can_reconnect: bool) -> None:
+        self._connected_state = connected
+        self.mode_box.setEnabled(connected)
+        self.input_box.setEnabled(connected)
+        self.manual_send_button.setEnabled(connected)
+        self.reconnect_button.setEnabled(can_reconnect)
+        for row in self.command_rows:
+            row.set_connected(connected)
+
+    def add_log(self, message: str, tag: str = "sys") -> None:
+        entry = LogEntry(tag=tag, message=message, byte_len=len(f"{message}\n".encode("utf-8")))
+        self._log_entries.append(entry)
+        self._visible_log_bytes += entry.byte_len
+
+        trimmed = False
+        while self._visible_log_bytes > MAX_VISIBLE_LOG_BYTES and len(self._log_entries) > 1:
+            removed = self._log_entries.pop(0)
+            self._visible_log_bytes -= removed.byte_len
+            trimmed = True
+
+        if trimmed:
+            self._render_log_entries()
+        else:
+            self._append_log_entry(entry)
+        self._scroll_log_to_bottom()
+
+    def clear_logs(self) -> None:
+        self._log_entries.clear()
+        self._visible_log_bytes = 0
+        self.log_output.clear()
+
+    def _render_log_entries(self) -> None:
+        self.log_output.clear()
+        for entry in self._log_entries:
+            self._append_log_entry(entry)
+        self._scroll_log_to_bottom()
+
+    def _append_log_entry(self, entry: LogEntry) -> None:
+        cursor = self.log_output.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if self.log_output.document().characterCount() > 1:
+            cursor.insertBlock()
+
+        spans: list[tuple[int, int, str, bool]] = []
+        timestamp_match = LOG_TIMESTAMP_PATTERN.match(entry.message)
+        if timestamp_match is not None:
+            spans.append(
+                (
+                    timestamp_match.start(),
+                    timestamp_match.end(),
+                    LOG_TIMESTAMP_COLOR,
+                    True,
+                )
+            )
+        for separator_match in re.finditer(
+            re.escape(LOG_SECTION_SEPARATOR),
+            entry.message,
+        ):
+            spans.append(
+                (
+                    separator_match.start(),
+                    separator_match.end(),
+                    LOG_SEPARATOR_COLOR,
+                    True,
+                )
+            )
+
+        position = 0
+        for start, end, color, bold in sorted(spans):
+            self._insert_log_text(cursor, entry.message[position:start], LOG_TEXT_COLOR)
+            self._insert_log_text(cursor, entry.message[start:end], color, bold)
+            position = end
+        self._insert_log_text(cursor, entry.message[position:], LOG_TEXT_COLOR)
+        self.log_output.setTextCursor(cursor)
+
+    @staticmethod
+    def _insert_log_text(
+        cursor: QTextCursor,
+        text: str,
+        color: str,
+        bold: bool = False,
+    ) -> None:
+        if not text:
+            return
+        text_format = QTextCharFormat()
+        text_format.setForeground(QColor(color))
+        if bold:
+            text_format.setFontWeight(QFont.Weight.DemiBold)
+        cursor.insertText(text, text_format)
+
+    def _scroll_log_to_bottom(self) -> None:
+        QTimer.singleShot(
+            0,
+            lambda: self.log_output.verticalScrollBar().setValue(
+                self.log_output.verticalScrollBar().maximum()
+            ),
+        )
+
+    def _scroll_commands_to_bottom(self) -> None:
+        QTimer.singleShot(
+            0,
+            lambda: self.command_scroll.verticalScrollBar().setValue(
+                self.command_scroll.verticalScrollBar().maximum()
+            ),
+        )
+
+    def get_input(self) -> str:
+        return self.input_box.toPlainText()
+
+    def get_tx_log_options(self) -> TxLogOptions:
+        return TxLogOptions(
+            show_timestamp=self.show_timestamp_checkbox.isChecked(),
+            show_hex=self.show_hex_checkbox.isChecked(),
+            show_utf8=self.show_utf8_checkbox.isChecked(),
+        )
+
+    def set_tx_log_options(self, options: TxLogOptions) -> None:
+        self.show_timestamp_checkbox.setChecked(options.show_timestamp)
+        self.show_hex_checkbox.setChecked(options.show_hex)
+        self.show_utf8_checkbox.setChecked(options.show_utf8)
+
+    def clear_input(self) -> None:
+        self.input_box.clear()
+
+    def stop_all_timers(self) -> None:
+        for row in self.command_rows:
+            row.stop_timer()
+
+    def get_command_configs(self) -> list[CommandConfig]:
+        return [row.to_config() for row in self.command_rows]
+
+    def load_command_configs(self, configs: list[CommandConfig]) -> None:
+        self.clear_command_rows()
+        if not configs:
+            self.add_command_row()
+            return
+        for config in configs:
+            self.add_command_row(config)
+
+    def clear_command_rows(self) -> None:
+        existing_rows = list(self.command_rows)
+        self.command_rows.clear()
+        for row in existing_rows:
+            row.stop_timer()
+            row.setParent(None)
+            row.deleteLater()
+
+    def handle_add_command_row(self) -> None:
+        self.add_command_row()
+
+    def add_command_row(self, config: CommandConfig | None = None) -> None:
+        row = CommandRow(self._dispatch_payload, self.remove_command_row, config)
+        row.set_connected(self._connected_state)
+        self.command_rows.append(row)
+        self.command_layout.insertWidget(self.command_layout.count() - 1, row)
+        self._scroll_commands_to_bottom()
+
+    def remove_command_row(self, row: CommandRow) -> None:
+        row.stop_timer()
+        if row in self.command_rows:
+            self.command_rows.remove(row)
+        row.setParent(None)
+        row.deleteLater()
+        if not self.command_rows:
+            self.add_command_row()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(APP_DISPLAY_NAME)
+        self.resize(1180, 780)
+        self._closing = False
+        self._button_feedback_filter = ButtonFeedbackFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            configure_application(app)
+            self.setWindowIcon(app.windowIcon())
+            app.installEventFilter(self._button_feedback_filter)
+        else:
+            self.setWindowIcon(get_application_icon())
+        self._projects: list[ProjectConfig] = []
+        self._current_project: ProjectConfig | None = None
+        self._scan_running = False
+        self._clear_logs_on_next_connect = True
+        self._active_device: DeviceRecord | None = None
+        self._rx_history: list[str] = []
+        self._rx_log_handle: TextIO | None = None
+        self._rx_log_path: Path | None = None
+
+        self.app_dir = get_app_directory()
+        self.commands_path = self.app_dir / COMMANDS_FILE_NAME
+        self.projects_dir = self.app_dir / PROJECTS_DIR_NAME
+        self.projects_path = self.projects_dir / PROJECTS_FILE_NAME
+        self.logs_dir = self.app_dir / "LOG"
+        self._projects = self.load_project_configs()
+        self._current_project = self._projects[0] if self._projects else None
+        self.scan_timer = QTimer(self)
+        self.scan_timer.setInterval(1000)
+        self.scan_timer.timeout.connect(self._scan_tick)
+
+        self.controller = BleController()
+        self.controller.scan_finished.connect(self.on_scan_results)
+        self.controller.connected.connect(self.on_device_connected)
+        self.controller.disconnected.connect(self.on_device_disconnected)
+        self.controller.pairing_changed.connect(self.on_pairing_changed)
+        self.controller.pairing_prompt.connect(self.on_pairing_prompt)
+        self.controller.log_message.connect(self.on_ble_log)
+        self.controller.error_occurred.connect(self.on_ble_error)
+        self.controller.status_changed.connect(self.on_ble_status)
+
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+
+        self.home_page = HomePage(
+            self.open_project,
+            self.add_project,
+            self.export_projects,
+            self.edit_project,
+            self.delete_project,
+            self.projects_path,
+        )
+        self.scan_page = ScanPage(
+            self.show_home,
+            self.scan_devices,
+            self.connect_device,
+            self.pair_device,
+            self.unpair_device,
+            self.disconnect_and_back,
+        )
+        self.terminal_page = TerminalPage(
+            self.disconnect_and_back,
+            self.send_data,
+            self.reconnect_device,
+            self.pair_active_device,
+            self.unpair_active_device,
+            self.clear_log_cache,
+            self.on_save_rx_logs_toggled,
+            self.dispatch_payload,
+            self.import_commands,
+            self.export_commands,
+        )
+        for checkbox in (
+            self.terminal_page.show_timestamp_checkbox,
+            self.terminal_page.show_hex_checkbox,
+            self.terminal_page.show_utf8_checkbox,
+        ):
+            checkbox.toggled.connect(self.on_log_options_changed)
+
+        self.stack.addWidget(self.home_page)
+        self.stack.addWidget(self.scan_page)
+        self.stack.addWidget(self.terminal_page)
+
+        self.apply_styles()
+        self.home_page.set_projects(self._projects)
+        self.show_home()
+        self.load_commands(show_feedback=False, show_missing=False, startup=True)
+
+    @staticmethod
+    def _with_time(text: str) -> str:
+        return f"[{current_time_text()}] {text}"
+
+    def load_project_configs(self) -> list[ProjectConfig]:
+        defaults = default_project_configs()
+        if not self.projects_path.exists():
+            try:
+                self._write_project_file(defaults)
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "项目配置",
+                    f"创建默认外部项目配置失败，将仅在本次运行中使用默认项目。\n文件: {self.projects_path}\n错误: {exc}",
+                )
+            return defaults
+
+        try:
+            raw_data = json.loads(self.projects_path.read_text(encoding="utf-8"))
+            raw_projects = raw_data.get("projects", raw_data) if isinstance(raw_data, dict) else raw_data
+            if not isinstance(raw_projects, list):
+                raise ValueError("项目配置文件格式应为列表或包含 projects 列表的对象。")
+
+            projects: list[ProjectConfig] = []
+            seen_names: set[str] = set()
+            for item in raw_projects:
+                project = ProjectConfig.from_dict(item)
+                if project.name in seen_names:
+                    continue
+                projects.append(project)
+                seen_names.add(project.name)
+
+            if projects:
+                return projects
+            raise ValueError("项目配置文件中没有有效项目。")
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "项目配置",
+                f"读取外部项目配置失败，将使用默认项目。\n文件: {self.projects_path}\n错误: {exc}",
+            )
+            return defaults
+
+    def _write_project_file(self, projects: list[ProjectConfig]) -> None:
+        self.projects_dir.mkdir(parents=True, exist_ok=True)
+        data = {
+            "projects": [project.to_dict() for project in projects],
+        }
+        self.projects_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def save_project_configs(self, show_feedback: bool) -> bool:
+        try:
+            self._write_project_file(self._projects)
+        except Exception as exc:
+            QMessageBox.critical(self, "项目配置", f"保存项目配置失败: {exc}")
+            return False
+
+        if show_feedback:
+            QMessageBox.information(self, "项目配置", f"项目配置已导出到:\n{self.projects_path}")
+        return True
+
+    def export_projects(self) -> None:
+        self.save_project_configs(show_feedback=True)
+
+    def _find_project(self, name: str) -> ProjectConfig | None:
+        for project in self._projects:
+            if project.name == name:
+                return project
+        return None
+
+    def _refresh_projects_home(self) -> None:
+        self.home_page.set_projects(self._projects)
+
+    def add_project(self) -> None:
+        dialog = ProjectDialog(self, existing_names={project.name for project in self._projects})
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self._projects.append(dialog.project_config())
+        self.save_project_configs(show_feedback=False)
+        self._refresh_projects_home()
+
+    def edit_project(self, name: str) -> None:
+        project = self._find_project(name)
+        if project is None:
+            QMessageBox.warning(self, "项目配置", f"未找到项目: {name}")
+            return
+
+        existing_names = {item.name for item in self._projects if item.name != name}
+        dialog = ProjectDialog(self, project=project, existing_names=existing_names)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        updated = dialog.project_config()
+        for index, item in enumerate(self._projects):
+            if item.name == name:
+                self._projects[index] = updated
+                break
+        if self._current_project is not None and self._current_project.name == name:
+            self._current_project = updated
+        self.save_project_configs(show_feedback=False)
+        self._refresh_projects_home()
+
+    def delete_project(self, name: str) -> None:
+        if name in {"DE26", "TEST"}:
+            QMessageBox.information(self, "项目配置", "默认项目不能删除，可点击编辑修改匹配规则。")
+            return
+        project = self._find_project(name)
+        if project is None:
+            return
+        if (
+            QMessageBox.question(self, "删除项目", f"确定删除项目“{name}”？")
+            != QMessageBox.Yes
+        ):
+            return
+
+        self._projects = [item for item in self._projects if item.name != name]
+        if self._current_project is not None and self._current_project.name == name:
+            self._current_project = self._projects[0] if self._projects else None
+        self.save_project_configs(show_feedback=False)
+        self._refresh_projects_home()
+
+    def apply_styles(self) -> None:
+        self.setStyleSheet(
+            """
+            QWidget {
+                background: transparent;
+                color: #F4F7FB;
+                font-family: "Microsoft YaHei UI";
+                font-size: 14px;
+                selection-background-color: #6555D9;
+                selection-color: #FFFFFF;
+            }
+            QMainWindow,
+            QStackedWidget,
+            QWidget#pageRoot,
+            QDialog,
+            QMessageBox,
+            QInputDialog {
+                background: #070B14;
+            }
+            QLabel,
+            QCheckBox {
+                background: transparent;
+            }
+            QFrame#card {
+                background: #0D1422;
+                border: 1px solid #1E2A40;
+                border-radius: 16px;
+            }
+            QFrame#rowCard {
+                background: #111B2E;
+                border: 1px solid #22304A;
+                border-radius: 12px;
+            }
+            QFrame#rowCard:hover {
+                background: #16233A;
+                border-color: #344664;
+            }
+            QFrame#commandRow {
+                background: #0A1120;
+                border: 1px solid #1E2A40;
+                border-radius: 9px;
+            }
+            QFrame#commandRow:hover {
+                background: #0D1628;
+                border-color: #344664;
+            }
+            QLabel#titleLabel {
+                color: #F8FAFF;
+                font-size: 29px;
+                font-weight: 700;
+                letter-spacing: 1px;
+            }
+            QLabel#sectionLabel {
+                color: #F4F7FB;
+                font-size: 19px;
+                font-weight: 700;
+            }
+            QLabel#subTitleLabel {
+                color: #9AA8BC;
+                font-size: 13px;
+            }
+            QLabel#hintLabel {
+                color: #718096;
+                font-size: 12px;
+            }
+            QLabel#deviceNameLabel {
+                color: #F4F7FB;
+                font-size: 15px;
+                font-weight: 700;
+            }
+            QLabel#rowHintLabel {
+                color: #93A4BA;
+                font-size: 12px;
+            }
+            QLabel#fieldLabel {
+                color: #DCE5F2;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            QPushButton {
+                min-height: 20px;
+                background: #151F33;
+                color: #EAF0F8;
+                border: 1px solid #2A3852;
+                border-radius: 9px;
+                padding: 9px 15px;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background: #1C2A43;
+                border-color: #465A7B;
+                color: #FFFFFF;
+            }
+            QPushButton:pressed {
+                background: #435777;
+                border-color: #B8C1FF;
+                color: #FFFFFF;
+            }
+            QPushButton:focus {
+                border: 2px solid #A99EFF;
+                padding: 8px 14px;
+            }
+            QPushButton[clickFlash="true"] {
+                background: #516889;
+                border-color: #DCD7FF;
+                color: #FFFFFF;
+            }
+            QPushButton[compact="true"] {
+                min-height: 18px;
+                border-radius: 7px;
+                padding: 2px 9px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton[compact="true"]:focus {
+                padding: 1px 8px;
+            }
+            QPushButton:default {
+                background: #7C6CF2;
+                color: #FFFFFF;
+                border-color: #A99EFF;
+            }
+            QPushButton#accentButton {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7868E8, stop:1 #6555D9);
+                color: #FFFFFF;
+                border-color: #9F94FA;
+            }
+            QPushButton#accentButton:hover {
+                background: #7868E8;
+                color: #FFFFFF;
+                border-color: #C2BAFF;
+            }
+            QPushButton#accentButton:pressed {
+                background: #5144B8;
+                color: #FFFFFF;
+                border-color: #E0DCFF;
+            }
+            QPushButton#accentButton:focus {
+                border: 2px solid #D0CAFF;
+                color: #FFFFFF;
+                padding: 8px 14px;
+            }
+            QPushButton#accentButton[clickFlash="true"] {
+                background: #4C3FB2;
+                color: #FFFFFF;
+                border-color: #FFFFFF;
+            }
+            QPushButton#secondaryButton {
+                background: #151F33;
+                color: #E6EDF7;
+                border-color: #2A3852;
+            }
+            QPushButton#secondaryButton:hover {
+                background: #1D2B45;
+                border-color: #465A7B;
+            }
+            QPushButton#secondaryButton:pressed {
+                background: #384D70;
+                border-color: #A5B4FC;
+            }
+            QPushButton#secondaryButton:focus {
+                border: 2px solid #A99EFF;
+                padding: 8px 14px;
+            }
+            QPushButton#secondaryButton[clickFlash="true"] {
+                background: #4B6082;
+                border-color: #D0D7FF;
+                color: #FFFFFF;
+            }
+            QPushButton#secondaryButton[timerActive="true"] {
+                background: #C97A2B;
+                color: #160D05;
+                border-color: #F0A75C;
+            }
+            QPushButton#secondaryButton[timerActive="true"]:hover {
+                background: #DF913E;
+                border-color: #FFC078;
+            }
+            QPushButton#secondaryButton[timerActive="true"]:pressed {
+                background: #A95F1C;
+                color: #FFFFFF;
+                border-color: #FFD1A1;
+            }
+            QPushButton#secondaryButton[timerActive="true"][clickFlash="true"] {
+                background: #FFD2A3;
+                color: #281406;
+                border-color: #FFF1DF;
+            }
+            QPushButton#dangerButton {
+                background: #351723;
+                color: #FDA4AF;
+                border-color: #6B2A42;
+            }
+            QPushButton#dangerButton:hover {
+                background: #4A1C2C;
+                color: #FFD0D6;
+                border-color: #9F3E5D;
+            }
+            QPushButton#dangerButton:pressed {
+                background: #D85C6F;
+                color: #17070A;
+                border-color: #FFD5DB;
+            }
+            QPushButton#dangerButton:focus {
+                border: 2px solid #FB7185;
+                padding: 8px 14px;
+            }
+            QPushButton#accentButton[compact="true"]:focus,
+            QPushButton#secondaryButton[compact="true"]:focus,
+            QPushButton#dangerButton[compact="true"]:focus {
+                padding: 1px 8px;
+            }
+            QPushButton#dangerButton[clickFlash="true"] {
+                background: #F87171;
+                color: #1D080B;
+                border-color: #FFE4E6;
+            }
+            QPushButton:disabled,
+            QPushButton#accentButton:disabled,
+            QPushButton#secondaryButton:disabled,
+            QPushButton#dangerButton:disabled {
+                background: #111827;
+                color: #566379;
+                border-color: #1F2A3D;
+            }
+            QPushButton#busyButton,
+            QPushButton#busyButton:disabled {
+                background: #B45309;
+                color: #FFFFFF;
+                border-color: #FBBF24;
+            }
+            QScrollArea#deviceScroll {
+                background: #0A1120;
+                border: 1px solid #1E2A40;
+                border-radius: 14px;
+            }
+            QPlainTextEdit#logOutput {
+                background: #070C16;
+                color: #DCE7F5;
+                border: 1px solid #20304A;
+                border-radius: 14px;
+                padding: 12px;
+                selection-background-color: #5144B8;
+                font-family: Consolas;
+                font-size: 12px;
+            }
+            QPlainTextEdit#logOutput:focus {
+                border-color: #7C6CF2;
+            }
+            QTextEdit#inputBox,
+            QComboBox,
+            QLineEdit,
+            QSpinBox {
+                background: #0A1120;
+                color: #EAF0F7;
+                border: 1px solid #273650;
+                border-radius: 10px;
+                padding: 7px 10px;
+                min-height: 20px;
+                selection-background-color: #6555D9;
+            }
+            QTextEdit#inputBox {
+                padding: 10px;
+            }
+            QTextEdit#inputBox:hover,
+            QComboBox:hover,
+            QLineEdit:hover,
+            QSpinBox:hover {
+                border-color: #3A4D6D;
+                background: #0D1628;
+            }
+            QTextEdit#inputBox:focus,
+            QComboBox:focus,
+            QLineEdit:focus,
+            QSpinBox:focus {
+                border: 2px solid #7C6CF2;
+                background: #0D1628;
+            }
+            QComboBox[compact="true"],
+            QLineEdit[compact="true"],
+            QSpinBox[compact="true"] {
+                border-radius: 7px;
+                padding: 3px 7px;
+                min-height: 18px;
+                font-size: 12px;
+            }
+            QComboBox::drop-down {
+                width: 24px;
+                border: none;
+                background: #121C2E;
+                border-top-right-radius: 9px;
+                border-bottom-right-radius: 9px;
+            }
+            QComboBox QAbstractItemView {
+                background: #111B2E;
+                color: #F4F7FB;
+                border: 1px solid #344664;
+                border-radius: 8px;
+                padding: 5px;
+                selection-background-color: #6555D9;
+                outline: none;
+            }
+            QSpinBox::up-button,
+            QSpinBox::down-button {
+                width: 18px;
+                background: #121C2E;
+                border: none;
+            }
+            QCheckBox#saveCheckBox {
+                color: #C7D2E2;
+                spacing: 8px;
+            }
+            QCheckBox#saveCheckBox:hover {
+                color: #FFFFFF;
+            }
+            QCheckBox#saveCheckBox:focus {
+                color: #CFC9FF;
+            }
+            QCheckBox#globalLogOptionCheckBox {
+                color: #B7C4D6;
+                spacing: 5px;
+                font-size: 12px;
+            }
+            QCheckBox#globalLogOptionCheckBox:hover {
+                color: #FFFFFF;
+            }
+            QCheckBox#globalLogOptionCheckBox:focus {
+                color: #DCD7FF;
+            }
+            QCheckBox#globalLogOptionCheckBox::indicator {
+                width: 15px;
+                height: 15px;
+            }
+            QSplitter::handle {
+                background: #19263B;
+                width: 4px;
+                margin: 8px 2px;
+                border-radius: 2px;
+            }
+            QSplitter::handle:hover {
+                background: #7C6CF2;
+            }
+            QScrollBar:vertical {
+                background: #080E19;
+                width: 11px;
+                margin: 2px;
+                border-radius: 5px;
+            }
+            QScrollBar::handle:vertical {
+                background: #2A3953;
+                min-height: 32px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #536789;
+            }
+            QScrollBar:horizontal {
+                background: #080E19;
+                height: 11px;
+                margin: 2px;
+                border-radius: 5px;
+            }
+            QScrollBar::handle:horizontal {
+                background: #2A3953;
+                min-width: 32px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #536789;
+            }
+            QScrollBar::add-line,
+            QScrollBar::sub-line {
+                width: 0px;
+                height: 0px;
+                background: transparent;
+            }
+            QScrollBar::add-page,
+            QScrollBar::sub-page {
+                background: transparent;
+            }
+            QDialogButtonBox QPushButton {
+                min-width: 86px;
+            }
+            QToolTip {
+                background: #111B2E;
+                color: #F4F7FB;
+                border: 1px solid #465A7B;
+                border-radius: 6px;
+                padding: 6px 8px;
+            }
+            """
+        )
+    def show_home(self) -> None:
+        self.stop_scan_updates(clear_devices=False)
+        self._refresh_projects_home()
+        self.stack.setCurrentWidget(self.home_page)
+
+    def open_project(self, name: str) -> None:
+        project = self._find_project(name)
+        if project is None:
+            QMessageBox.warning(self, "项目配置", f"未找到项目: {name}")
+            return
+        self._current_project = project
+        self.stop_scan_updates(clear_devices=True)
+        match_summary = project.match_summary()
+        self.scan_page.set_project_info(
+            title=f"项目 {project.name}",
+            status_text=f"点击“扫描设备”开始查找 {match_summary} 的设备。",
+            empty_text=f"没有扫描到 {match_summary} 的设备。",
+        )
+        self.stack.setCurrentWidget(self.scan_page)
+
+    def scan_devices(self) -> None:
+        if self._scan_running:
+            self.stop_scan_updates(clear_devices=False)
+            self.scan_page.set_status("已停止扫描，当前列表保留最后一次 RSSI。")
+            return
+
+        self._scan_running = True
+        self.controller.reset_scan_results()
+        self.scan_page.set_scanning(True)
+        match_summary = self._current_project.match_summary() if self._current_project else "所有 BLE 设备"
+        self.scan_page.set_status(f"正在扫描 {match_summary}，RSSI 每秒更新...")
+        self._scan_tick()
+        self.scan_timer.start()
+
+    def _scan_tick(self) -> None:
+        self.controller.scan(project=self._current_project)
+
+    def stop_scan_updates(self, clear_devices: bool) -> None:
+        self.scan_timer.stop()
+        self.controller.stop_scan()
+        self._scan_running = False
+        self.scan_page.set_scanning(False)
+        if clear_devices:
+            self.controller.reset_scan_results()
+
+    def connect_device(self, address: str) -> None:
+        if not self.scan_page.begin_device_operation("connect", address):
+            return
+        self._clear_logs_on_next_connect = True
+        self.stop_scan_updates(clear_devices=False)
+        self.scan_page.set_status(f"正在连接 {address} ...")
+        self.controller.connect_to(address)
+
+    def reconnect_device(self) -> None:
+        self._clear_logs_on_next_connect = False
+        self.stop_scan_updates(clear_devices=False)
+        self.terminal_page.set_connection_state(False, can_reconnect=False)
+        self.terminal_page.set_status(self._with_time("正在重连蓝牙设备..."))
+        self.terminal_page.add_log(self._with_time("正在重连蓝牙设备..."), "sys")
+        self.controller.reconnect_last()
+
+    def pair_device(self, address: str) -> None:
+        if not self.scan_page.begin_device_operation("pair", address):
+            return
+        self.stop_scan_updates(clear_devices=False)
+        self.scan_page.set_status(f"正在配对 {address} ...")
+        self.controller.pair_device(address)
+
+    def unpair_device(self, address: str) -> None:
+        self.stop_scan_updates(clear_devices=False)
+        self.scan_page.set_status(f"正在删除 {address} 的配对 ...")
+        self.controller.unpair_device(address)
+
+    def pair_active_device(self) -> None:
+        address = self.terminal_page.current_address
+        if address:
+            self.terminal_page.set_status(self._with_time("正在配对蓝牙设备..."))
+            self.controller.pair_device(address)
+
+    def unpair_active_device(self) -> None:
+        address = self.terminal_page.current_address
+        if address:
+            self.terminal_page.set_status(self._with_time("正在删除蓝牙设备配对..."))
+            self.controller.unpair_device(address)
+
+    def clear_log_cache(self) -> None:
+        self.terminal_page.clear_logs()
+        self._rx_history.clear()
+        self.terminal_page.set_status("已清空当前日志缓存。")
+
+    def disconnect_and_back(self) -> None:
+        self.terminal_page.stop_all_timers()
+        self._close_rx_log_capture()
+        self.controller.disconnect_from_device()
+        self.stack.setCurrentWidget(self.scan_page)
+
+    def send_data(self) -> None:
+        raw_text = self.terminal_page.get_input()
+        if not raw_text.strip():
+            QMessageBox.warning(self, "发送数据", "请输入要发送的数据。")
+            return
+
+        try:
+            payload = parse_payload(self.terminal_page.mode_box.currentText(), raw_text)
+        except ValueError as exc:
+            QMessageBox.critical(self, "发送数据", str(exc))
+            return
+
+        self.dispatch_payload(payload, False)
+
+    def on_log_options_changed(self, _checked: bool = False) -> None:
+        self.controller.set_log_options(self.terminal_page.get_tx_log_options())
+
+    def dispatch_payload(
+        self,
+        payload: bytes,
+        silent: bool,
+        log_options: TxLogOptions | None = None,
+    ) -> bool:
+        if not self.controller.is_connected:
+            if not silent and not self._closing:
+                QMessageBox.warning(self, "发送数据", "当前设备未连接。")
+            return False
+        options = log_options or self.terminal_page.get_tx_log_options()
+        self.controller.send_payload(payload, options)
+        return True
+
+    def on_scan_results(self, devices: list[DeviceRecord]) -> None:
+        self.scan_page.show_devices(devices)
+        if self._active_device is None:
+            return
+        for device in devices:
+            if device.address == self._active_device.address:
+                self._active_device.rssi = device.rssi
+                self.terminal_page.update_connected_rssi(device.rssi)
+                break
+
+    def on_device_connected(self, record: DeviceRecord, write_uuid: str, notify_uuid: str) -> None:
+        self.stop_scan_updates(clear_devices=False)
+        self.scan_page.finish_device_operation("connect", record.address)
+        reconnecting = not self._clear_logs_on_next_connect
+        if self._clear_logs_on_next_connect:
+            self.terminal_page.clear_logs()
+            self.terminal_page.clear_input()
+            self.terminal_page.stop_all_timers()
+        self._rx_history.clear()
+        self._close_rx_log_capture()
+
+        self._active_device = record
+        self.scan_page.set_connected_address(record.address)
+        self.terminal_page.set_connection_info(record, write_uuid, notify_uuid)
+        if reconnecting:
+            self.terminal_page.set_status(self._with_time("蓝牙重连成功，可继续发送和接收数据。"))
+            self.terminal_page.add_log(
+                self._with_time(f"蓝牙重连成功: {record.name} ({record.address})"),
+                "sys",
+            )
+        else:
+            self.terminal_page.set_status(self._with_time("已连接，可发送和接收数据。"))
+        self.terminal_page.set_connection_state(True, can_reconnect=False)
+        self.stack.setCurrentWidget(self.terminal_page)
+
+        if self.terminal_page.save_rx_checkbox.isChecked() and (
+            self._clear_logs_on_next_connect or self._rx_log_handle is None
+        ):
+            self._start_rx_log_capture()
+
+    def on_device_disconnected(self, user_requested: bool) -> None:
+        self.terminal_page.stop_all_timers()
+        self.scan_page.finish_device_operation()
+        self.scan_page.set_connected_address(None)
+        self.terminal_page.set_connection_state(False, can_reconnect=self.controller.last_device is not None)
+        if user_requested:
+            self.terminal_page.set_status(self._with_time("蓝牙断开。"))
+            self.terminal_page.add_log(self._with_time("蓝牙断开。"), "sys")
+            self._close_rx_log_capture()
+        else:
+            self.terminal_page.set_status(self._with_time("蓝牙断开，可点击重连。"))
+            self.terminal_page.add_log(self._with_time("蓝牙断开，可点击重连。"), "err")
+            self.stack.setCurrentWidget(self.terminal_page)
+
+    def on_pairing_changed(self, address: str, paired: bool, message: str) -> None:
+        self.scan_page.finish_device_operation("pair", address)
+        self.scan_page.set_pairing_state(address, paired)
+        if self._active_device is not None and self._active_device.address == address:
+            self._active_device.paired = paired
+        if self.terminal_page.current_address == address:
+            self.terminal_page.set_pairing_state(paired, has_device=True)
+            self.terminal_page.set_status(message)
+
+    def on_pairing_prompt(self, prompt: PairingPrompt) -> None:
+        if self._closing:
+            if prompt.response is not None and not prompt.response.done():
+                prompt.response.set_result(None)
+            return
+
+        if prompt.kind == "display_pin":
+            QMessageBox.information(
+                self,
+                "蓝牙 Passkey",
+                f"请在设备“{prompt.device_name}”上输入以下 Passkey：\n\n{prompt.pin}",
+            )
+            return
+
+        if prompt.kind == "provide_pin":
+            pin, accepted = QInputDialog.getText(
+                self,
+                "输入蓝牙 Passkey",
+                f"请输入设备“{prompt.device_name}”显示的 Passkey 或 PIN：",
+                QLineEdit.Normal,
+            )
+            response = pin if accepted and pin.strip() else None
+        elif prompt.kind == "confirm_pin_match":
+            response = (
+                QMessageBox.question(
+                    self,
+                    "确认蓝牙 Passkey",
+                    f"设备“{prompt.device_name}”显示的数字是否为：\n\n{prompt.pin}",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                == QMessageBox.Yes
+            )
+        else:
+            response = None
+
+        if prompt.response is not None and not prompt.response.done():
+            prompt.response.set_result(response)
+
+    def on_ble_log(self, message: str, tag: str) -> None:
+        self.terminal_page.add_log(message, tag)
+        if tag == "rx":
+            self._rx_history.append(message)
+            if self.terminal_page.save_rx_checkbox.isChecked():
+                if self._rx_log_handle is None:
+                    self._start_rx_log_capture()
+                self._append_rx_log_line(message)
+
+    def on_ble_error(self, message: str) -> None:
+        self.scan_page.finish_device_operation()
+        if message.startswith("扫描失败:"):
+            self.stop_scan_updates(clear_devices=False)
+        self.scan_page.set_scanning(False)
+        self.scan_page.set_status(message)
+        self.terminal_page.set_status(message)
+        self.terminal_page.add_log(message, "err")
+        if not self.controller.is_connected:
+            self.terminal_page.set_connection_state(
+                False,
+                can_reconnect=self.controller.last_device is not None,
+            )
+        if not self._closing:
+            QMessageBox.critical(self, APP_DISPLAY_NAME, message)
+
+    def on_ble_status(self, message: str) -> None:
+        self.scan_page.set_status(message)
+        self.terminal_page.set_status(message)
+
+    def on_save_rx_logs_toggled(self, checked: bool) -> None:
+        if checked:
+            self._start_rx_log_capture()
+            if self._rx_log_path is not None and not self._closing:
+                QMessageBox.information(self, "保存日志", f"收到日志将保存到:\n{self._rx_log_path}")
+        else:
+            self._close_rx_log_capture()
+
+    def load_commands(
+        self,
+        show_feedback: bool,
+        show_missing: bool,
+        startup: bool = False,
+    ) -> None:
+        if not self.commands_path.exists():
+            if show_missing:
+                QMessageBox.warning(self, "导入命令", f"未找到命令文件:\n{self.commands_path}")
+            return
+
+        configs: list[CommandConfig] = []
+        invalid_lines: list[int] = []
+        imported_log_options = TxLogOptions()
+        has_imported_log_options = False
+
+        try:
+            lines = self.commands_path.read_text(encoding="utf-8").splitlines()
+        except Exception as exc:
+            QMessageBox.critical(self, "导入命令", f"读取命令文件失败: {exc}")
+            return
+
+        for index, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            parts = line.split("\t", 5)
+            if len(parts) == 4 and parts[0] == COMMAND_LOG_OPTIONS_HEADER:
+                flag_values = parts[1:]
+                if any(value not in {"0", "1"} for value in flag_values):
+                    invalid_lines.append(index)
+                    continue
+                imported_log_options = TxLogOptions(
+                    show_timestamp=flag_values[0] == "1",
+                    show_hex=flag_values[1] == "1",
+                    show_utf8=flag_values[2] == "1",
+                )
+                has_imported_log_options = True
+                continue
+
+            if len(parts) == 6:
+                (
+                    mode,
+                    interval_text,
+                    timestamp_text,
+                    hex_text,
+                    utf8_text,
+                    content,
+                ) = parts
+                flag_values = (timestamp_text, hex_text, utf8_text)
+                if any(value not in {"0", "1"} for value in flag_values):
+                    invalid_lines.append(index)
+                    continue
+                if not has_imported_log_options:
+                    imported_log_options = TxLogOptions(
+                        show_timestamp=timestamp_text == "1",
+                        show_hex=hex_text == "1",
+                        show_utf8=utf8_text == "1",
+                    )
+                    has_imported_log_options = True
+            else:
+                command_parts = line.split("\t", 2)
+                if len(command_parts) != 3:
+                    invalid_lines.append(index)
+                    continue
+                mode, interval_text, content = command_parts
+
+            if mode not in SEND_MODES:
+                invalid_lines.append(index)
+                continue
+            try:
+                interval_ms = int(interval_text)
+            except ValueError:
+                invalid_lines.append(index)
+                continue
+            if interval_ms <= 0:
+                invalid_lines.append(index)
+                continue
+            configs.append(
+                CommandConfig(
+                    mode=mode,
+                    interval_ms=interval_ms,
+                    content=content,
+                )
+            )
+
+        self.terminal_page.set_tx_log_options(imported_log_options)
+        self.terminal_page.load_command_configs(configs)
+
+        if invalid_lines:
+            preview = ", ".join(str(line_no) for line_no in invalid_lines[:10])
+            suffix = " ..." if len(invalid_lines) > 10 else ""
+            text = f"以下行格式无效，已跳过: {preview}{suffix}"
+            if startup:
+                QTimer.singleShot(0, lambda: QMessageBox.warning(self, "命令文件", text))
+            else:
+                QMessageBox.warning(self, "导入命令", text)
+
+        if show_feedback:
+            QMessageBox.information(self, "导入命令", f"已加载 {len(configs)} 条命令。")
+
+    def import_commands(self) -> None:
+        self.load_commands(show_feedback=True, show_missing=True, startup=False)
+
+    def export_commands(self) -> None:
+        options = self.terminal_page.get_tx_log_options()
+        lines = [
+            (
+                f"{COMMAND_LOG_OPTIONS_HEADER}\t{int(options.show_timestamp)}\t"
+                f"{int(options.show_hex)}\t{int(options.show_utf8)}"
+            ),
+            *(
+                f"{config.mode}\t{config.interval_ms}\t{config.content}"
+                for config in self.terminal_page.get_command_configs()
+            ),
+        ]
+        try:
+            self.commands_path.write_text("\n".join(lines), encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.critical(self, "导出命令", f"保存命令文件失败: {exc}")
+            return
+        QMessageBox.information(self, "导出命令", f"命令已导出到:\n{self.commands_path}")
+
+    def _start_rx_log_capture(self) -> None:
+        self._close_rx_log_capture()
+
+        record = self._active_device or self.controller.last_device
+        if record is None:
+            return
+
+        try:
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            file_name = f"{sanitize_filename(record.name)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+            self._rx_log_path = self.logs_dir / file_name
+            self._rx_log_handle = self._rx_log_path.open("w", encoding="utf-8", newline="\n")
+            for line in self._rx_history:
+                self._rx_log_handle.write(line + "\n")
+            self._rx_log_handle.flush()
+        except Exception as exc:
+            self._rx_log_path = None
+            self._rx_log_handle = None
+            if self.terminal_page.save_rx_checkbox.isChecked():
+                self.terminal_page.save_rx_checkbox.blockSignals(True)
+                self.terminal_page.save_rx_checkbox.setChecked(False)
+                self.terminal_page.save_rx_checkbox.blockSignals(False)
+            QMessageBox.critical(self, "保存日志", f"创建日志文件失败: {exc}")
+
+    def _append_rx_log_line(self, line: str) -> None:
+        if self._rx_log_handle is None:
+            return
+        try:
+            self._rx_log_handle.write(line + "\n")
+            self._rx_log_handle.flush()
+        except Exception as exc:
+            self._close_rx_log_capture()
+            if self.terminal_page.save_rx_checkbox.isChecked():
+                self.terminal_page.save_rx_checkbox.blockSignals(True)
+                self.terminal_page.save_rx_checkbox.setChecked(False)
+                self.terminal_page.save_rx_checkbox.blockSignals(False)
+            QMessageBox.critical(self, "保存日志", f"写入日志失败: {exc}")
+
+    def _close_rx_log_capture(self) -> None:
+        if self._rx_log_handle is not None:
+            try:
+                self._rx_log_handle.close()
+            except Exception:
+                pass
+        self._rx_log_handle = None
+        self._rx_log_path = None
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
+        self.stop_scan_updates(clear_devices=False)
+        self._close_rx_log_capture()
+        self.controller.shutdown()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self._button_feedback_filter)
+        super().closeEvent(event)
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    configure_application(app)
+    app.setFont(QFont("Microsoft YaHei UI", 10))
+    window = MainWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,17 @@
+{
+  "score": 97,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "The focused compact send-button label is centered and fully visible.",
+    "The two-pixel focus border and click highlight remain visible without reducing label space."
+  ],
+  "suggestions": [
+    "Keep the compact variant focus selector after standard variant focus rules.",
+    "Apply the compact property to future fixed-size command buttons."
+  ],
+  "reasoning": "The after screenshot preserves the complete label inside the 50x28 button while retaining the intended white focus outline and purple click feedback.",
+  "threshold": 90,
+  "threshold_pass": true,
+  "next_actions": []
+}

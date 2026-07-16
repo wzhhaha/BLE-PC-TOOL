@@ -1,0 +1,28 @@
+{
+  "scope": "device-operation-busy",
+  "updated_at": "2026-07-16T18:30:00+08:00",
+  "iteration": 1,
+  "status": "complete",
+  "score": 94,
+  "verdict": "pass",
+  "category_match": true,
+  "threshold": 90,
+  "threshold_pass": true,
+  "reference": "User requirement: selected action shows a distinct busy label/color and all device actions are locked during connect/pair.",
+  "artifacts": [
+    ".omx/state/device-operation-busy/after-connect-busy.png",
+    ".omx/state/device-operation-busy/after-pair-busy.png"
+  ],
+  "differences": [
+    "The selected connect action changes immediately to a high-contrast amber ''正在连接...'' button.",
+    "The selected pair action changes immediately to a high-contrast amber ''正在配对...'' button.",
+    "Every other device-row action and the scan button are visibly disabled during the in-flight operation.",
+    "All three device rows remain aligned at 1180x780 with no busy-label clipping."
+  ],
+  "suggestions": [
+    "Preserve amber as the semantic color for exclusive in-progress device actions.",
+    "Keep the operation lock centralized if more device-row actions are added."
+  ],
+  "reasoning": "Both required busy states are immediately identifiable, the selected target remains visually prominent, and concurrent device actions are clearly unavailable without weakening the dark interface hierarchy.",
+  "next_actions": []
+}

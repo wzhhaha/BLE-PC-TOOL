@@ -1,0 +1,17 @@
+{
+  "score": 96,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "Connect buttons now use a purple fill with white text.",
+    "Send buttons retain a purple fill with white text in every enabled interaction state."
+  ],
+  "suggestions": [
+    "Keep primary-button text white when adding future interaction states.",
+    "Avoid broad descendant background selectors inside scroll areas."
+  ],
+  "reasoning": "The final scan and terminal screenshots show consistent purple primary buttons with clearly readable white text, while secondary controls and card hierarchy remain intact.",
+  "threshold": 90,
+  "threshold_pass": true,
+  "next_actions": []
+}

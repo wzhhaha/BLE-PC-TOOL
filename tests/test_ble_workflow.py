@@ -1,0 +1,710 @@
+import asyncio
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton
+
+import main
+
+
+class FakeBleakClient:
+    instances = []
+
+    def __init__(self, target, **kwargs):
+        self.target = target
+        self.pair_before_connect = kwargs.get("pair", False)
+        self.is_connected = False
+        self.unpaired = False
+        type(self).instances.append(self)
+
+    async def connect(self):
+        self.is_connected = True
+
+    async def disconnect(self):
+        self.is_connected = False
+
+    async def unpair(self):
+        self.unpaired = True
+
+
+class FakeCharacteristic:
+    def __init__(self, uuid, properties):
+        self.uuid = uuid
+        self.properties = properties
+
+
+class FakeService:
+    def __init__(self, characteristics):
+        self.characteristics = characteristics
+
+
+class FakeGattClient:
+    instances = []
+    service_batches = []
+
+    def __init__(self, target, **kwargs):
+        self.target = target
+        self.options = kwargs
+        self.services = [FakeService(type(self).service_batches[len(type(self).instances)])]
+        self.is_connected = False
+        type(self).instances.append(self)
+
+    async def connect(self):
+        self.is_connected = True
+
+    async def disconnect(self):
+        self.is_connected = False
+
+    async def start_notify(self, _characteristic, _callback):
+        return None
+
+
+class FakePairingArgs:
+    def __init__(self, pairing_kind, pin=""):
+        self.pairing_kind = pairing_kind
+        self.pin = pin
+        self.accept = Mock()
+        self.accept_with_pin = Mock()
+
+
+class FakeDeferral:
+    def __init__(self):
+        self.complete = Mock()
+
+
+class BleWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_application_metadata_version_and_icon_share_one_source(self):
+        expected_name = "BLE上位机-所属宗门南北绿豆宗-V1.0"
+        self.assertEqual(main.APP_VERSION, "V1.0")
+        self.assertEqual(
+            main.APP_DISPLAY_NAME,
+            f"{main.APP_NAME_PREFIX}-{main.APP_VERSION}",
+        )
+        self.assertEqual(main.APP_DISPLAY_NAME, expected_name)
+
+        window = main.MainWindow()
+        self.assertEqual(window.windowTitle(), expected_name)
+        self.assertEqual(self.app.applicationName(), expected_name)
+        self.assertEqual(self.app.applicationDisplayName(), expected_name)
+        self.assertEqual(self.app.applicationVersion(), "V1.0")
+        self.assertFalse(window.windowIcon().isNull())
+        self.assertTrue(window.windowIcon().availableSizes())
+        self.assertTrue(main.get_resource_path(main.APP_ICON_RESOURCE).is_file())
+        self.assertTrue(
+            any(
+                label.objectName() == "titleLabel" and label.text() == expected_name
+                for label in window.home_page.findChildren(QLabel)
+            )
+        )
+
+        build_script = Path("build_exe.ps1").read_text(encoding="utf-8")
+        self.assertIn("APP_VERSION", build_script)
+        self.assertIn("APP_NAME_PREFIX", build_script)
+        self.assertNotIn("V1.0", build_script)
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_scan_page_shows_pairing_and_connection_actions(self):
+        calls = []
+        page = main.ScanPage(
+            lambda: None,
+            lambda: None,
+            lambda address: calls.append(("connect", address)),
+            lambda address: calls.append(("pair", address)),
+            lambda address: calls.append(("unpair", address)),
+            lambda: calls.append(("disconnect", None)),
+        )
+        unpaired = main.DeviceRecord("A", "AA:00:00:00:00:01", "-50", object())
+        paired = main.DeviceRecord("B", "AA:00:00:00:00:02", "-60", object(), paired=True)
+
+        page.show_devices([unpaired, paired])
+        page.set_connected_address(paired.address)
+
+        labels = [label.text() for label in page.findChildren(QLabel)]
+        row_buttons = page.findChildren(QPushButton)
+        buttons = [button.text() for button in row_buttons]
+        self.assertTrue(any("配对: 未配对" in text for text in labels))
+        self.assertTrue(any("状态: 已连接" in text and "配对: 已配对" in text for text in labels))
+        self.assertIn("配对", buttons)
+        self.assertIn("删除配对", buttons)
+        self.assertIn("连接", buttons)
+        self.assertIn("断开连接", buttons)
+
+        for button_text in ("配对", "删除配对", "连接", "断开连接"):
+            next(button for button in row_buttons if button.text() == button_text).click()
+        self.assertEqual(
+            calls,
+            [
+                ("pair", unpaired.address),
+                ("unpair", paired.address),
+                ("connect", unpaired.address),
+                ("disconnect", None),
+            ],
+        )
+
+        page.deleteLater()
+
+    def test_device_operation_busy_state_is_exclusive(self):
+        page = main.ScanPage(
+            lambda: None,
+            lambda: None,
+            lambda _address: None,
+            lambda _address: None,
+            lambda _address: None,
+            lambda: None,
+        )
+        first = main.DeviceRecord("A", "AA:00:00:00:00:01", "-50", object())
+        second = main.DeviceRecord("B", "AA:00:00:00:00:02", "-60", object())
+        page.show_devices([first, second])
+
+        def current_row_buttons():
+            buttons = []
+            for index in range(page.device_layout.count()):
+                row = page.device_layout.itemAt(index).widget()
+                if row is not None:
+                    buttons.extend(row.findChildren(QPushButton))
+            return buttons
+
+        self.assertTrue(page.begin_device_operation("connect", first.address))
+        self.assertEqual(page.busy_operation, ("connect", first.address))
+        buttons = current_row_buttons()
+        connect_busy = next(button for button in buttons if button.text() == "正在连接...")
+        self.assertEqual(connect_busy.objectName(), "busyButton")
+        self.assertTrue(all(not button.isEnabled() for button in buttons))
+        self.assertFalse(page.scan_button.isEnabled())
+
+        self.assertFalse(page.begin_device_operation("pair", second.address))
+        self.assertEqual(page.busy_operation, ("connect", first.address))
+        self.assertFalse(page.finish_device_operation("pair", second.address))
+        self.assertTrue(page.finish_device_operation("connect", first.address))
+        self.assertEqual(page.busy_operation, (None, None))
+        self.assertTrue(all(button.isEnabled() for button in current_row_buttons()))
+        self.assertTrue(page.scan_button.isEnabled())
+
+        self.assertTrue(page.begin_device_operation("pair", second.address))
+        buttons = current_row_buttons()
+        pair_busy = next(button for button in buttons if button.text() == "正在配对...")
+        self.assertEqual(pair_busy.objectName(), "busyButton")
+        self.assertTrue(all(not button.isEnabled() for button in buttons))
+        self.assertTrue(page.finish_device_operation("pair", second.address))
+
+        page.deleteLater()
+
+    def test_main_window_rejects_concurrent_device_operations_and_unlocks(self):
+        window = main.MainWindow()
+        first_address = "AA:00:00:00:00:01"
+        second_address = "AA:00:00:00:00:02"
+        window.controller.stop_scan = Mock()
+        window.controller.connect_to = Mock()
+        window.controller.pair_device = Mock()
+        window.scan_page.show_devices(
+            [
+                main.DeviceRecord("A", first_address, "-50", object()),
+                main.DeviceRecord("B", second_address, "-60", object()),
+            ]
+        )
+
+        window.connect_device(first_address)
+        window.pair_device(second_address)
+
+        window.controller.connect_to.assert_called_once_with(first_address)
+        window.controller.pair_device.assert_not_called()
+        self.assertEqual(
+            window.scan_page.busy_operation,
+            ("connect", first_address),
+        )
+
+        with patch.object(main.QMessageBox, "critical"):
+            window.on_ble_error("连接失败")
+        self.assertEqual(window.scan_page.busy_operation, (None, None))
+
+        window.pair_device(second_address)
+        window.controller.pair_device.assert_called_once_with(second_address)
+        self.assertEqual(window.scan_page.busy_operation, ("pair", second_address))
+        window.on_pairing_changed(second_address, True, "配对成功")
+        self.assertEqual(window.scan_page.busy_operation, (None, None))
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_connect_and_reconnect_stop_scan_updates(self):
+        window = main.MainWindow()
+        window.controller.stop_scan = Mock()
+        window.controller.connect_to = Mock()
+        window.controller.reconnect_last = Mock()
+
+        window._scan_running = True
+        window.scan_timer.start()
+        window.connect_device("AA:00:00:00:00:01")
+        self.assertFalse(window._scan_running)
+        self.assertFalse(window.scan_timer.isActive())
+        window.controller.stop_scan.assert_called()
+        window.controller.connect_to.assert_called_once_with("AA:00:00:00:00:01")
+
+        window._scan_running = True
+        window.scan_timer.start()
+        window.reconnect_device()
+        self.assertFalse(window._scan_running)
+        self.assertFalse(window.scan_timer.isActive())
+        window.controller.reconnect_last.assert_called_once_with()
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_pair_and_unpair_update_cached_state(self):
+        controller = main.BleController()
+        record = main.DeviceRecord("A", "AA:00:00:00:00:01", "-50", object())
+        controller._devices[record.address] = record
+        FakeBleakClient.instances.clear()
+
+        with (
+            patch.object(main, "BleakClient", FakeBleakClient),
+            patch.object(controller, "_pair_windows", new=AsyncMock()) as pair_windows,
+        ):
+            asyncio.run(controller._pair(record.address))
+            self.assertTrue(record.paired)
+            pair_windows.assert_awaited_once_with(record)
+
+            asyncio.run(controller._unpair(record.address))
+            self.assertFalse(record.paired)
+            self.assertTrue(FakeBleakClient.instances[-1].unpaired)
+
+        controller.shutdown()
+
+    def test_passkey_prompt_accepts_leading_zero_pin(self):
+        from winrt.windows.devices.enumeration import DevicePairingKinds
+
+        controller = main.BleController()
+        record = main.DeviceRecord("A", "AA:00:00:00:00:01", "-50", object())
+        args = FakePairingArgs(DevicePairingKinds.PROVIDE_PIN)
+        deferral = FakeDeferral()
+
+        def provide_pin(prompt):
+            self.assertEqual(prompt.kind, "provide_pin")
+            prompt.response.set_result("001234")
+
+        controller.pairing_prompt.connect(provide_pin)
+        asyncio.run(controller._handle_pairing_request(record, args, deferral))
+
+        args.accept_with_pin.assert_called_once_with("001234")
+        deferral.complete.assert_called_once_with()
+        controller.shutdown()
+
+    def test_passkey_match_requires_user_confirmation(self):
+        from winrt.windows.devices.enumeration import DevicePairingKinds
+
+        controller = main.BleController()
+        record = main.DeviceRecord("A", "AA:00:00:00:00:01", "-50", object())
+        args = FakePairingArgs(DevicePairingKinds.CONFIRM_PIN_MATCH, pin="654321")
+        deferral = FakeDeferral()
+
+        def confirm_pin(prompt):
+            self.assertEqual(prompt.pin, "654321")
+            prompt.response.set_result(True)
+
+        controller.pairing_prompt.connect(confirm_pin)
+        asyncio.run(controller._handle_pairing_request(record, args, deferral))
+
+        args.accept.assert_called_once_with()
+        deferral.complete.assert_called_once_with()
+        controller.shutdown()
+
+    def test_display_passkey_is_accepted_and_forwarded_to_ui(self):
+        from winrt.windows.devices.enumeration import DevicePairingKinds
+
+        controller = main.BleController()
+        record = main.DeviceRecord("A", "AA:00:00:00:00:01", "-50", object())
+        args = FakePairingArgs(DevicePairingKinds.DISPLAY_PIN, pin="123456")
+        deferral = FakeDeferral()
+        prompts = []
+        controller.pairing_prompt.connect(prompts.append)
+
+        asyncio.run(controller._handle_pairing_request(record, args, deferral))
+
+        args.accept.assert_called_once_with()
+        self.assertEqual(prompts[0].kind, "display_pin")
+        self.assertEqual(prompts[0].pin, "123456")
+        deferral.complete.assert_called_once_with()
+        controller.shutdown()
+
+    def test_main_window_returns_passkey_from_input_dialog(self):
+        window = main.MainWindow()
+        prompt_response = main.concurrent.futures.Future()
+        prompt = main.PairingPrompt(
+            device_name="A",
+            address="AA:00:00:00:00:01",
+            kind="provide_pin",
+            response=prompt_response,
+        )
+
+        with patch.object(main.QInputDialog, "getText", return_value=("000000", True)):
+            window.on_pairing_prompt(prompt)
+
+        self.assertEqual(prompt_response.result(), "000000")
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_connect_refreshes_gatt_services_and_retries_without_cache(self):
+        controller = main.BleController()
+        original_device = object()
+        refreshed_device = object()
+        record = main.DeviceRecord(
+            "A",
+            "AA:00:00:00:00:01",
+            "-50",
+            original_device,
+            paired=True,
+        )
+        controller._devices[record.address] = record
+        FakeGattClient.instances.clear()
+        FakeGattClient.service_batches = [
+            [FakeCharacteristic("00001800-0000-1000-8000-00805f9b34fb", ["read"])],
+            [FakeCharacteristic("0000fff2-0000-1000-8000-00805f9b34fb", ["write"])],
+        ]
+
+        with (
+            patch.object(main, "BleakClient", FakeGattClient),
+            patch.object(
+                main.BleakScanner,
+                "find_device_by_address",
+                new=AsyncMock(return_value=refreshed_device),
+            ) as find_device,
+            patch.object(
+                controller,
+                "_read_pairing_state",
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(main.asyncio, "sleep", new=AsyncMock()),
+        ):
+            asyncio.run(controller._connect(record.address))
+
+        self.assertEqual(len(FakeGattClient.instances), 2)
+        self.assertFalse(FakeGattClient.instances[0].is_connected)
+        self.assertTrue(FakeGattClient.instances[1].is_connected)
+        self.assertEqual(
+            FakeGattClient.instances[0].options.get("winrt"),
+            {"use_cached_services": False},
+        )
+        self.assertTrue(FakeGattClient.instances[0].options.get("pair"))
+        find_device.assert_awaited_once_with(record.address, timeout=3.0)
+        self.assertIs(record.device, refreshed_device)
+        self.assertTrue(controller.is_connected)
+        self.assertEqual(controller._write_char.uuid, "0000fff2-0000-1000-8000-00805f9b34fb")
+
+        controller.shutdown()
+
+    def test_stop_scan_cancels_the_inflight_scan(self):
+        controller = main.BleController()
+        future = Mock()
+        future.done.return_value = False
+        controller._scan_future = future
+
+        controller.stop_scan()
+
+        future.cancel.assert_called_once_with()
+        controller.shutdown()
+
+    def test_terminal_pairing_buttons_follow_device_state(self):
+        window = main.MainWindow()
+        record = main.DeviceRecord("A", "AA:00:00:00:00:01", "-50", object(), paired=True)
+
+        window.terminal_page.set_connection_info(record, "write", "notify")
+        self.assertFalse(window.terminal_page.pair_button.isEnabled())
+        self.assertTrue(window.terminal_page.unpair_button.isEnabled())
+        self.assertIn("已配对", window.terminal_page.device_label.text())
+
+        window.terminal_page.set_pairing_state(False)
+        self.assertTrue(window.terminal_page.pair_button.isEnabled())
+        self.assertFalse(window.terminal_page.unpair_button.isEnabled())
+        self.assertIn("未配对", window.terminal_page.device_label.text())
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_every_button_flashes_after_mouse_click(self):
+        window = main.MainWindow()
+        button = QPushButton("Feedback test", window)
+        button.resize(140, 40)
+        button.show()
+        QApplication.processEvents()
+
+        QTest.mouseClick(button, Qt.LeftButton)
+        QApplication.processEvents()
+        self.assertTrue(button.property("clickFlash"))
+
+        QTest.qWait(220)
+        QApplication.processEvents()
+        self.assertFalse(button.property("clickFlash"))
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_primary_button_text_is_white_in_every_state(self):
+        window = main.MainWindow()
+        style_sheet = window.styleSheet()
+        selectors = (
+            "QPushButton:default",
+            "QPushButton#accentButton",
+            "QPushButton#accentButton:hover",
+            "QPushButton#accentButton:pressed",
+            "QPushButton#accentButton:focus",
+            'QPushButton#accentButton[clickFlash="true"]',
+            "QPushButton#busyButton:disabled",
+        )
+        for selector in selectors:
+            block_start = style_sheet.index(selector)
+            block_end = style_sheet.index("}", block_start)
+            self.assertIn("color: #FFFFFF;", style_sheet[block_start:block_end])
+
+        self.assertNotIn("QScrollArea#deviceScroll QWidget", style_sheet)
+
+        compact_focus = 'QPushButton#accentButton[compact="true"]:focus'
+        block_start = style_sheet.index(compact_focus)
+        block_end = style_sheet.index("}", block_start)
+        self.assertIn("padding: 1px 8px;", style_sheet[block_start:block_end])
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+
+    def test_tx_log_options_control_timestamp_hex_and_utf8(self):
+        hex_only = main.TxLogOptions(
+            show_timestamp=False,
+            show_hex=True,
+            show_utf8=False,
+        )
+        self.assertEqual(
+            main.format_tx_log(b"A", "12:34:56.789", hex_only),
+            "TX  HEX: 41",
+        )
+
+        both = main.TxLogOptions(
+            show_timestamp=True,
+            show_hex=True,
+            show_utf8=True,
+        )
+        self.assertEqual(
+            main.format_tx_log(b"A", "12:34:56.789", both),
+            f"[12:34:56.789] TX  HEX: 41{main.LOG_SECTION_SEPARATOR}UTF8: A",
+        )
+
+        utf8_only = main.TxLogOptions(
+            show_timestamp=True,
+            show_hex=False,
+            show_utf8=True,
+        )
+        self.assertEqual(
+            main.format_tx_log(b"A", "12:34:56.789", utf8_only),
+            "[12:34:56.789] TX  UTF8: A",
+        )
+
+        self.assertEqual(
+            main.format_rx_log(b"A", "12:34:56.789", hex_only),
+            "RX  HEX: 41",
+        )
+        self.assertEqual(
+            main.format_rx_log(b"A", "12:34:56.789", both),
+            f"[12:34:56.789] RX  HEX: 41{main.LOG_SECTION_SEPARATOR}UTF8: A",
+        )
+        self.assertEqual(
+            main.format_rx_log(b"A", "12:34:56.789", utf8_only),
+            "[12:34:56.789] RX  UTF8: A",
+        )
+
+    def test_receive_notifications_use_current_global_options(self):
+        controller = main.BleController()
+        logs = []
+        controller.log_message.connect(
+            lambda message, tag: logs.append((message, tag))
+        )
+
+        with patch.object(controller, "_now", return_value="12:34:56.789"):
+            controller.set_log_options(main.TxLogOptions(False, True, False))
+            controller._handle_notification(None, bytearray(b"A"))
+            controller.set_log_options(main.TxLogOptions(True, False, True))
+            controller._handle_notification(None, bytearray(b"B"))
+
+        self.assertEqual(
+            logs,
+            [
+                ("RX  HEX: 41", "rx"),
+                ("[12:34:56.789] RX  UTF8: B", "rx"),
+            ],
+        )
+        controller.shutdown()
+
+    def test_custom_command_row_has_no_log_option_checkboxes(self):
+        dispatch = Mock(return_value=True)
+        row = main.CommandRow(
+            dispatch,
+            Mock(),
+            main.CommandConfig(mode="UTF-8", interval_ms=1000, content="A"),
+        )
+        row.set_connected(True)
+
+        self.assertEqual(row.findChildren(QCheckBox), [])
+        row._handle_send()
+
+        dispatch.assert_called_once_with(b"A", False)
+        row.deleteLater()
+
+    def test_terminal_global_log_options_drive_manual_and_custom_sends(self):
+        window = main.MainWindow()
+        options = main.TxLogOptions(
+            show_timestamp=False,
+            show_hex=True,
+            show_utf8=False,
+        )
+        window.terminal_page.set_tx_log_options(options)
+        self.assertEqual(window.controller._log_options, options)
+
+        global_checkboxes = [
+            checkbox
+            for checkbox in window.terminal_page.findChildren(QCheckBox)
+            if checkbox.objectName() == "globalLogOptionCheckBox"
+        ]
+        self.assertEqual(
+            [checkbox.text() for checkbox in global_checkboxes],
+            ["时间", "HEX", "UTF-8"],
+        )
+        self.assertEqual(window.terminal_page.get_tx_log_options(), options)
+
+        window.controller._is_connected = True
+        window.controller.send_payload = Mock()
+        window.terminal_page.load_command_configs(
+            [main.CommandConfig(mode="UTF-8", interval_ms=1000, content="A")]
+        )
+        window.terminal_page.set_connection_state(True, can_reconnect=False)
+
+        window.dispatch_payload(b"M", False)
+        window.terminal_page.command_rows[0]._handle_send()
+        window.terminal_page.command_rows[0]._handle_timer_timeout()
+
+        calls = window.controller.send_payload.call_args_list
+        self.assertEqual(calls[0].args, (b"M", options))
+        self.assertEqual(calls[1].args, (b"A", options))
+        self.assertEqual(calls[2].args, (b"A", options))
+
+        window.controller._is_connected = False
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_global_log_options_export_import_and_old_command_formats(self):
+        window = main.MainWindow()
+        commands_path = (Path.cwd() / ".omx" / "test-commands-roundtrip.txt").resolve()
+        commands_path.unlink(missing_ok=True)
+        window.commands_path = commands_path
+        try:
+            expected = main.CommandConfig(
+                mode="UTF-8",
+                interval_ms=750,
+                content="hello",
+            )
+            expected_options = main.TxLogOptions(
+                show_timestamp=False,
+                show_hex=True,
+                show_utf8=False,
+            )
+            window.terminal_page.load_command_configs([expected])
+            window.terminal_page.set_tx_log_options(expected_options)
+
+            with patch.object(main.QMessageBox, "information"):
+                window.export_commands()
+
+            self.assertEqual(
+                commands_path.read_text(encoding="utf-8"),
+                "# BLE_TOOL_LOG_OPTIONS\t0\t1\t0\nUTF-8\t750\thello",
+            )
+
+            window.terminal_page.load_command_configs([])
+            window.terminal_page.set_tx_log_options(main.TxLogOptions())
+            window.load_commands(show_feedback=False, show_missing=False)
+            self.assertEqual(window.terminal_page.get_command_configs(), [expected])
+            self.assertEqual(
+                window.terminal_page.get_tx_log_options(),
+                expected_options,
+            )
+
+            commands_path.write_text(
+                "UTF-8\t500\t0\t0\t1\tlegacy-six-column",
+                encoding="utf-8",
+            )
+            window.load_commands(show_feedback=False, show_missing=False)
+            self.assertEqual(
+                window.terminal_page.get_command_configs(),
+                [
+                    main.CommandConfig(
+                        mode="UTF-8",
+                        interval_ms=500,
+                        content="legacy-six-column",
+                    )
+                ],
+            )
+            self.assertEqual(
+                window.terminal_page.get_tx_log_options(),
+                main.TxLogOptions(False, False, True),
+            )
+
+            commands_path.write_text(
+                "UTF-8\t500\tlegacy-three-column",
+                encoding="utf-8",
+            )
+            window.load_commands(show_feedback=False, show_missing=False)
+            self.assertEqual(
+                window.terminal_page.get_tx_log_options(),
+                main.TxLogOptions(),
+            )
+        finally:
+            commands_path.unlink(missing_ok=True)
+
+        window.controller.shutdown()
+        window.deleteLater()
+    def test_log_timestamp_and_separator_use_vivid_colors(self):
+        window = main.MainWindow()
+        message = (
+            f"[12:34:56.789] TX  HEX: 41"
+            f"{main.LOG_SECTION_SEPARATOR}UTF8: A"
+        )
+
+        window.terminal_page.add_log(message, "tx")
+
+        self.assertEqual(window.terminal_page.log_output.toPlainText(), message)
+        fragments = []
+        block = window.terminal_page.log_output.document().firstBlock()
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            if fragment.isValid():
+                fragments.append(
+                    (
+                        fragment.text(),
+                        fragment.charFormat().foreground().color().name().upper(),
+                    )
+                )
+            iterator += 1
+
+        timestamp_color = next(
+            color for text, color in fragments if text == "[12:34:56.789]"
+        )
+        separator_color = next(
+            color for text, color in fragments if text == main.LOG_SECTION_SEPARATOR
+        )
+        self.assertEqual(timestamp_color, main.LOG_TIMESTAMP_COLOR)
+        self.assertEqual(separator_color, main.LOG_SEPARATOR_COLOR)
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+if __name__ == "__main__":
+    unittest.main()
