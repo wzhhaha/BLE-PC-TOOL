@@ -84,8 +84,8 @@ class BleWorkflowTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_application_metadata_version_and_icon_share_one_source(self):
-        expected_name = "BLE上位机-所属宗门南北绿豆宗-V1.0"
-        self.assertEqual(main.APP_VERSION, "V1.0")
+        expected_name = f"{main.APP_NAME_PREFIX}-{main.APP_VERSION}"
+        self.assertRegex(main.APP_VERSION, r"^V\d+\.\d+$")
         self.assertEqual(
             main.APP_DISPLAY_NAME,
             f"{main.APP_NAME_PREFIX}-{main.APP_VERSION}",
@@ -96,7 +96,7 @@ class BleWorkflowTests(unittest.TestCase):
         self.assertEqual(window.windowTitle(), expected_name)
         self.assertEqual(self.app.applicationName(), expected_name)
         self.assertEqual(self.app.applicationDisplayName(), expected_name)
-        self.assertEqual(self.app.applicationVersion(), "V1.0")
+        self.assertEqual(self.app.applicationVersion(), main.APP_VERSION)
         self.assertFalse(window.windowIcon().isNull())
         self.assertTrue(window.windowIcon().availableSizes())
         self.assertTrue(main.get_resource_path(main.APP_ICON_RESOURCE).is_file())
@@ -110,7 +110,12 @@ class BleWorkflowTests(unittest.TestCase):
         build_script = Path("build_exe.ps1").read_text(encoding="utf-8")
         self.assertIn("APP_VERSION", build_script)
         self.assertIn("APP_NAME_PREFIX", build_script)
-        self.assertNotIn("V1.0", build_script)
+        self.assertNotIn(main.APP_VERSION, build_script)
+
+        build_launcher = Path("build_dist.bat").read_text(encoding="utf-8")
+        self.assertIn("build_exe.ps1", build_launcher)
+        self.assertIn("-ExecutionPolicy Bypass", build_launcher)
+        self.assertIn("BLE_BUILD_NO_PAUSE", build_launcher)
 
         window.controller.shutdown()
         window.deleteLater()
@@ -123,6 +128,7 @@ class BleWorkflowTests(unittest.TestCase):
             lambda address: calls.append(("connect", address)),
             lambda address: calls.append(("pair", address)),
             lambda address: calls.append(("unpair", address)),
+            lambda address: calls.append(("enter", address)),
             lambda: calls.append(("disconnect", None)),
         )
         unpaired = main.DeviceRecord("A", "AA:00:00:00:00:01", "-50", object())
@@ -139,16 +145,30 @@ class BleWorkflowTests(unittest.TestCase):
         self.assertIn("配对", buttons)
         self.assertIn("删除配对", buttons)
         self.assertIn("连接", buttons)
+        self.assertIn("进入", buttons)
         self.assertIn("断开连接", buttons)
 
-        for button_text in ("配对", "删除配对", "连接", "断开连接"):
-            next(button for button in row_buttons if button.text() == button_text).click()
+        next(button for button in row_buttons if button.text() == "配对").click()
+        next(button for button in row_buttons if button.text() == "删除配对").click()
+        enabled_connect = next(
+            button for button in row_buttons
+            if button.text() == "连接" and button.isEnabled()
+        )
+        disabled_connect = next(
+            button for button in row_buttons
+            if button.text() == "连接" and not button.isEnabled()
+        )
+        enabled_connect.click()
+        disabled_connect.click()
+        next(button for button in row_buttons if button.text() == "进入").click()
+        next(button for button in row_buttons if button.text() == "断开连接").click()
         self.assertEqual(
             calls,
             [
                 ("pair", unpaired.address),
                 ("unpair", paired.address),
                 ("connect", unpaired.address),
+                ("enter", paired.address),
                 ("disconnect", None),
             ],
         )
@@ -159,6 +179,7 @@ class BleWorkflowTests(unittest.TestCase):
         page = main.ScanPage(
             lambda: None,
             lambda: None,
+            lambda _address: None,
             lambda _address: None,
             lambda _address: None,
             lambda _address: None,
@@ -235,6 +256,117 @@ class BleWorkflowTests(unittest.TestCase):
         window.on_pairing_changed(second_address, True, "配对成功")
         self.assertEqual(window.scan_page.busy_operation, (None, None))
 
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_scan_pair_success_connects_in_place_and_enters_terminal(self):
+        window = main.MainWindow()
+        record = main.DeviceRecord(
+            "A",
+            "AA:00:00:00:00:01",
+            "-50",
+            object(),
+        )
+        window.controller.stop_scan = Mock()
+        window.controller.pair_device = Mock()
+        window.controller.connect_to = Mock()
+        window.scan_page.show_devices([record])
+        window.stack.setCurrentWidget(window.scan_page)
+
+        window.pair_device(record.address)
+        window.on_pairing_changed(record.address, True, "配对成功")
+
+        window.controller.pair_device.assert_called_once_with(record.address)
+        window.controller.connect_to.assert_called_once_with(record.address)
+        self.assertEqual(
+            window.scan_page.busy_operation,
+            ("connect", record.address),
+        )
+        self.assertIs(window.stack.currentWidget(), window.scan_page)
+
+        window.on_device_connected(record, "write", "notify")
+        self.assertIs(window.stack.currentWidget(), window.scan_page)
+
+        row = window.scan_page.device_layout.itemAt(0).widget()
+        row_buttons = row.findChildren(QPushButton)
+        connect_button = next(button for button in row_buttons if button.text() == "连接")
+        enter_button = next(button for button in row_buttons if button.text() == "进入")
+        self.assertFalse(connect_button.isEnabled())
+        self.assertTrue(enter_button.isEnabled())
+
+        window.controller._is_connected = True
+        enter_button.click()
+        self.assertIs(window.stack.currentWidget(), window.terminal_page)
+
+        window.controller._is_connected = False
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_terminal_unpair_is_reflected_after_returning_to_scan(self):
+        window = main.MainWindow()
+        record = main.DeviceRecord(
+            "A",
+            "AA:00:00:00:00:01",
+            "-50",
+            object(),
+            paired=True,
+        )
+        window.scan_page.show_devices([record])
+        window.on_device_connected(record, "write", "notify")
+
+        window.on_pairing_changed(record.address, False, "已删除配对")
+        window.on_device_disconnected(True)
+        window.controller.disconnect_from_device = Mock()
+        window.disconnect_and_back()
+
+        row = window.scan_page.device_layout.itemAt(0).widget()
+        row_buttons = [button.text() for button in row.findChildren(QPushButton)]
+        row_labels = [label.text() for label in row.findChildren(QLabel)]
+        self.assertIn("配对", row_buttons)
+        self.assertNotIn("删除配对", row_buttons)
+        self.assertNotIn("进入", row_buttons)
+        self.assertTrue(any("配对: 未配对" in text for text in row_labels))
+        self.assertIs(window.stack.currentWidget(), window.scan_page)
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_disconnect_and_back_keeps_paired_terminal_enterable(self):
+        window = main.MainWindow()
+        record = main.DeviceRecord(
+            "A",
+            "AA:00:00:00:00:01",
+            "-50",
+            object(),
+            paired=True,
+        )
+        window.scan_page.show_devices([record])
+        window.controller._is_connected = True
+        window.controller._last_device = record
+        window.on_device_connected(record, "write", "notify")
+        window.controller.disconnect_from_device = Mock()
+
+        window.disconnect_and_back()
+        window.controller._is_connected = False
+        window.on_device_disconnected(True)
+
+        row = window.scan_page.device_layout.itemAt(0).widget()
+        row_buttons = row.findChildren(QPushButton)
+        enter_button = next(button for button in row_buttons if button.text() == "进入")
+        connect_button = next(button for button in row_buttons if button.text() == "连接")
+        self.assertTrue(enter_button.isEnabled())
+        self.assertTrue(connect_button.isEnabled())
+        self.assertNotIn(
+            "断开连接",
+            [button.text() for button in row_buttons],
+        )
+
+        enter_button.click()
+        self.assertIs(window.stack.currentWidget(), window.terminal_page)
+        self.assertTrue(window.terminal_page.reconnect_button.isEnabled())
+        self.assertFalse(window.terminal_page.manual_send_button.isEnabled())
+
+        window.controller._last_device = None
         window.controller.shutdown()
         window.deleteLater()
 
@@ -429,6 +561,29 @@ class BleWorkflowTests(unittest.TestCase):
         self.assertFalse(window.terminal_page.unpair_button.isEnabled())
         self.assertIn("未配对", window.terminal_page.device_label.text())
 
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_terminal_disconnect_stays_on_terminal_page(self):
+        window = main.MainWindow()
+        window.stack.setCurrentWidget(window.terminal_page)
+        window.terminal_page.set_connection_state(True, can_reconnect=False)
+        window.controller.disconnect_from_device = Mock()
+        window.controller._is_connected = True
+
+        top_bar = window.terminal_page.layout().itemAt(0).layout()
+        self.assertLess(
+            top_bar.indexOf(window.terminal_page.disconnect_button),
+            top_bar.indexOf(window.terminal_page.pair_button),
+        )
+        window.terminal_page.disconnect_button.click()
+
+        window.controller.disconnect_from_device.assert_called_once_with()
+        self.assertIs(window.stack.currentWidget(), window.terminal_page)
+        self.assertFalse(window.terminal_page.disconnect_button.isEnabled())
+        self.assertFalse(window.terminal_page.manual_send_button.isEnabled())
+
+        window.controller._is_connected = False
         window.controller.shutdown()
         window.deleteLater()
 

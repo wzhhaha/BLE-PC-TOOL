@@ -1,0 +1,13 @@
+{
+  "score": 96,
+  "threshold": 90,
+  "threshold_passed": true,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [],
+  "suggestions": [],
+  "reasoning": "At 1180x780, the connected-device action row preserves 12px gaps, all four labels fit with internal padding, the disabled Connect state remains readable, and the right edge retains 15px clearance.",
+  "next_actions": [
+    "Build and smoke-test the Windows executable."
+  ]
+}

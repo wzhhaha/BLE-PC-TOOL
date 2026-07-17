@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
 from bleak import BleakClient, BleakScanner
 
 
-APP_VERSION = "V1.0"
+APP_VERSION = "V1.1"
 APP_NAME_PREFIX = "BLE上位机-所属宗门南北绿豆宗"
 APP_DISPLAY_NAME = f"{APP_NAME_PREFIX}-{APP_VERSION}"
 APP_ICON_RESOURCE = Path("assets") / "app_icon.ico"
@@ -1206,6 +1206,7 @@ class ScanPage(QWidget):
         on_connect,
         on_pair,
         on_unpair,
+        on_enter,
         on_disconnect,
     ) -> None:
         super().__init__()
@@ -1213,10 +1214,12 @@ class ScanPage(QWidget):
         self._on_connect = on_connect
         self._on_pair = on_pair
         self._on_unpair = on_unpair
+        self._on_enter = on_enter
         self._on_disconnect = on_disconnect
         self._empty_text = "没有扫描到设备。"
         self._devices: list[DeviceRecord] = []
         self._connected_address: str | None = None
+        self._terminal_address: str | None = None
         self._busy_action: str | None = None
         self._busy_address: str | None = None
 
@@ -1312,6 +1315,12 @@ class ScanPage(QWidget):
         self._connected_address = address
         self._render_devices()
 
+    def set_terminal_address(self, address: str | None) -> None:
+        if self._terminal_address == address:
+            return
+        self._terminal_address = address
+        self._render_devices()
+
     def set_pairing_state(self, address: str, paired: bool) -> None:
         for device in self._devices:
             if device.address == address:
@@ -1383,26 +1392,41 @@ class ScanPage(QWidget):
             pairing_button.setEnabled(self._busy_action is None)
 
             connected = device.address == self._connected_address
+            enterable = connected or (
+                device.paired and device.address == self._terminal_address
+            )
             connecting_busy = (
                 self._busy_action == "connect" and self._busy_address == device.address
             )
-            connect_button = QPushButton(
-                "正在连接..." if connecting_busy else "断开连接" if connected else "连接"
-            )
+            connect_button = QPushButton("正在连接..." if connecting_busy else "连接")
             connect_button.setObjectName(
                 "busyButton" if connecting_busy else "secondaryButton" if connected else "accentButton"
             )
-            if connected:
-                connect_button.clicked.connect(self._on_disconnect)
-            else:
+            if not connected:
                 connect_button.clicked.connect(
                     lambda _checked=False, addr=device.address: self._on_connect(addr)
                 )
-            connect_button.setEnabled(self._busy_action is None)
+            connect_button.setEnabled(self._busy_action is None and not connected)
 
             row_layout.addLayout(info_layout, 1)
             row_layout.addWidget(pairing_button)
             row_layout.addWidget(connect_button)
+            if enterable:
+                enter_button = QPushButton("进入")
+                enter_button.setObjectName("accentButton")
+                enter_button.clicked.connect(
+                    lambda _checked=False, addr=device.address: self._on_enter(addr)
+                )
+                enter_button.setEnabled(self._busy_action is None)
+
+                row_layout.addWidget(enter_button)
+            if connected:
+                disconnect_button = QPushButton("断开连接")
+                disconnect_button.setObjectName("secondaryButton")
+                disconnect_button.clicked.connect(self._on_disconnect)
+                disconnect_button.setEnabled(self._busy_action is None)
+
+                row_layout.addWidget(disconnect_button)
 
             self.device_layout.addWidget(row)
 
@@ -1559,6 +1583,7 @@ class TerminalPage(QWidget):
     def __init__(
         self,
         on_back,
+        on_disconnect,
         on_manual_send,
         on_reconnect,
         on_pair,
@@ -1608,6 +1633,12 @@ class TerminalPage(QWidget):
         self.reconnect_button.setObjectName("accentButton")
         self.reconnect_button.clicked.connect(on_reconnect)
 
+        self.disconnect_button = QPushButton("断开")
+        self.disconnect_button.setObjectName("secondaryButton")
+        self.disconnect_button.setProperty("compact", True)
+        self.disconnect_button.setFixedHeight(28)
+        self.disconnect_button.clicked.connect(on_disconnect)
+
         self.pair_button = QPushButton("配对")
         self.pair_button.setObjectName("secondaryButton")
         self.pair_button.setProperty("compact", True)
@@ -1626,6 +1657,7 @@ class TerminalPage(QWidget):
         top_bar.addStretch()
         top_bar.addWidget(self.clear_log_button)
         top_bar.addWidget(self.save_rx_checkbox)
+        top_bar.addWidget(self.disconnect_button)
         top_bar.addWidget(self.pair_button)
         top_bar.addWidget(self.unpair_button)
         top_bar.addWidget(self.reconnect_button)
@@ -1807,6 +1839,7 @@ class TerminalPage(QWidget):
         self.mode_box.setEnabled(connected)
         self.input_box.setEnabled(connected)
         self.manual_send_button.setEnabled(connected)
+        self.disconnect_button.setEnabled(connected)
         self.reconnect_button.setEnabled(can_reconnect)
         for row in self.command_rows:
             row.set_connected(connected)
@@ -1987,6 +2020,7 @@ class MainWindow(QMainWindow):
         self._current_project: ProjectConfig | None = None
         self._scan_running = False
         self._clear_logs_on_next_connect = True
+        self._stay_on_scan_after_connect_address: str | None = None
         self._active_device: DeviceRecord | None = None
         self._rx_history: list[str] = []
         self._rx_log_handle: TextIO | None = None
@@ -2030,10 +2064,12 @@ class MainWindow(QMainWindow):
             self.connect_device,
             self.pair_device,
             self.unpair_device,
+            self.enter_connected_device,
             self.disconnect_and_back,
         )
         self.terminal_page = TerminalPage(
             self.disconnect_and_back,
+            self.disconnect_only,
             self.send_data,
             self.reconnect_device,
             self.pair_active_device,
@@ -2622,9 +2658,10 @@ class MainWindow(QMainWindow):
         if clear_devices:
             self.controller.reset_scan_results()
 
-    def connect_device(self, address: str) -> None:
+    def connect_device(self, address: str, stay_on_scan: bool = False) -> None:
         if not self.scan_page.begin_device_operation("connect", address):
             return
+        self._stay_on_scan_after_connect_address = address if stay_on_scan else None
         self._clear_logs_on_next_connect = True
         self.stop_scan_updates(clear_devices=False)
         self.scan_page.set_status(f"正在连接 {address} ...")
@@ -2670,8 +2707,40 @@ class MainWindow(QMainWindow):
     def disconnect_and_back(self) -> None:
         self.terminal_page.stop_all_timers()
         self._close_rx_log_capture()
+        if self._active_device is not None:
+            self.scan_page.set_pairing_state(
+                self._active_device.address,
+                self._active_device.paired,
+            )
         self.controller.disconnect_from_device()
         self.stack.setCurrentWidget(self.scan_page)
+
+    def enter_connected_device(self, address: str) -> None:
+        if (
+            self._active_device is None
+            or self._active_device.address != address
+            or self.terminal_page.current_address != address
+        ):
+            self.scan_page.set_terminal_address(None)
+            self.scan_page.set_status("该设备还没有可进入的终端会话，请先连接。")
+            return
+        self.terminal_page.set_connection_state(
+            self.controller.is_connected,
+            can_reconnect=(
+                not self.controller.is_connected
+                and self.controller.last_device is not None
+            ),
+        )
+        self.stack.setCurrentWidget(self.terminal_page)
+
+    def disconnect_only(self) -> None:
+        if not self.controller.is_connected:
+            return
+        self.terminal_page.stop_all_timers()
+        self._close_rx_log_capture()
+        self.terminal_page.set_connection_state(False, can_reconnect=False)
+        self.terminal_page.set_status(self._with_time("正在断开蓝牙设备..."))
+        self.controller.disconnect_from_device()
 
     def send_data(self) -> None:
         raw_text = self.terminal_page.get_input()
@@ -2705,16 +2774,18 @@ class MainWindow(QMainWindow):
         return True
 
     def on_scan_results(self, devices: list[DeviceRecord]) -> None:
+        if self._active_device is not None:
+            for device in devices:
+                if device.address == self._active_device.address:
+                    device.paired = self._active_device.paired
+                    self._active_device.rssi = device.rssi
+                    self.terminal_page.update_connected_rssi(device.rssi)
+                    break
         self.scan_page.show_devices(devices)
-        if self._active_device is None:
-            return
-        for device in devices:
-            if device.address == self._active_device.address:
-                self._active_device.rssi = device.rssi
-                self.terminal_page.update_connected_rssi(device.rssi)
-                break
 
     def on_device_connected(self, record: DeviceRecord, write_uuid: str, notify_uuid: str) -> None:
+        stay_on_scan = self._stay_on_scan_after_connect_address == record.address
+        self._stay_on_scan_after_connect_address = None
         self.stop_scan_updates(clear_devices=False)
         self.scan_page.finish_device_operation("connect", record.address)
         reconnecting = not self._clear_logs_on_next_connect
@@ -2727,6 +2798,7 @@ class MainWindow(QMainWindow):
 
         self._active_device = record
         self.scan_page.set_connected_address(record.address)
+        self.scan_page.set_terminal_address(record.address)
         self.terminal_page.set_connection_info(record, write_uuid, notify_uuid)
         if reconnecting:
             self.terminal_page.set_status(self._with_time("蓝牙重连成功，可继续发送和接收数据。"))
@@ -2737,7 +2809,12 @@ class MainWindow(QMainWindow):
         else:
             self.terminal_page.set_status(self._with_time("已连接，可发送和接收数据。"))
         self.terminal_page.set_connection_state(True, can_reconnect=False)
-        self.stack.setCurrentWidget(self.terminal_page)
+        if stay_on_scan:
+            self.scan_page.set_status(
+                f"已配对并连接 {record.name}，点击“进入”打开连接页面。"
+            )
+        else:
+            self.stack.setCurrentWidget(self.terminal_page)
 
         if self.terminal_page.save_rx_checkbox.isChecked() and (
             self._clear_logs_on_next_connect or self._rx_log_handle is None
@@ -2745,6 +2822,7 @@ class MainWindow(QMainWindow):
             self._start_rx_log_capture()
 
     def on_device_disconnected(self, user_requested: bool) -> None:
+        self._stay_on_scan_after_connect_address = None
         self.terminal_page.stop_all_timers()
         self.scan_page.finish_device_operation()
         self.scan_page.set_connected_address(None)
@@ -2759,13 +2837,22 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentWidget(self.terminal_page)
 
     def on_pairing_changed(self, address: str, paired: bool, message: str) -> None:
+        paired_from_scan = (
+            paired
+            and self.stack.currentWidget() is self.scan_page
+            and self.scan_page.busy_operation == ("pair", address)
+        )
         self.scan_page.finish_device_operation("pair", address)
         self.scan_page.set_pairing_state(address, paired)
+        if not paired and self.terminal_page.current_address == address:
+            self.scan_page.set_terminal_address(None)
         if self._active_device is not None and self._active_device.address == address:
             self._active_device.paired = paired
         if self.terminal_page.current_address == address:
             self.terminal_page.set_pairing_state(paired, has_device=True)
             self.terminal_page.set_status(message)
+        if paired_from_scan:
+            self.connect_device(address, stay_on_scan=True)
 
     def on_pairing_prompt(self, prompt: PairingPrompt) -> None:
         if self._closing:
@@ -2816,6 +2903,7 @@ class MainWindow(QMainWindow):
                 self._append_rx_log_line(message)
 
     def on_ble_error(self, message: str) -> None:
+        self._stay_on_scan_after_connect_address = None
         self.scan_page.finish_device_operation()
         if message.startswith("扫描失败:"):
             self.stop_scan_updates(clear_devices=False)

@@ -53,3 +53,4 @@ Write-Host "更稳的做法是先执行: .\.venv\Scripts\python.exe -m pip insta
     --hidden-import "PySide6.QtGui" `
     --hidden-import "PySide6.QtWidgets" `
     $entryPoint
+exit $LASTEXITCODE

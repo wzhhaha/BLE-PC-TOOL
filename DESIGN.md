@@ -2,7 +2,7 @@
 
 ## Source of truth
 - Status: Active
-- Last refreshed: 2026-07-16
+- Last refreshed: 2026-07-17
 - Primary product surfaces: 项目首页、BLE 扫描与设备列表、连接终端、项目配置与系统弹窗。
 - Evidence reviewed: `main.py` 中的 PySide6 页面结构、控件对象名、布局尺寸及 `MainWindow.apply_styles()`；仓库内未发现既有品牌资产、设计稿或截图基线。
 
@@ -46,6 +46,8 @@
 - Variants and states: primary/secondary/danger/timer-active；default/hover/pressed/focus/disabled/clickFlash。
 - Token/component ownership: 色板和组件状态集中在 `MainWindow.apply_styles()`；瞬时交互反馈由应用级按钮事件过滤器负责。
 - Exclusive device operation: Connecting and pairing use amber busy buttons and temporarily disable every device-row action to prevent concurrent operations.
+- Terminal disconnect actions: “断开”位于“配对”左侧，仅断开 BLE 并保留终端页与日志；“断开并返回”继续用于断开后返回设备列表。断开完成后禁用收发并启用“重连”。
+- Device list connection actions: 配对状态与 GATT 数据连接状态分开表达。列表配对成功后自动建立数据连接但保留列表页；连接成功的设备显示禁用的“连接”、可用的“进入”和“断开连接”，点击“进入”才打开终端页。已配对设备断开并返回后保留“进入”，用于查看原终端并执行“重连”；取消配对后立即恢复“配对”并清除该终端入口。
 
 ## Accessibility
 - Primary action text: Use white text in default, hover, pressed, focus, and click-highlight states.
