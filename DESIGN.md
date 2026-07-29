@@ -2,7 +2,7 @@
 
 ## Source of truth
 - Status: Active
-- Last refreshed: 2026-07-17
+- Last refreshed: 2026-07-22
 - Primary product surfaces: 项目首页、BLE 扫描与设备列表、连接终端、项目配置与系统弹窗。
 - Evidence reviewed: `main.py` 中的 PySide6 页面结构、控件对象名、布局尺寸及 `MainWindow.apply_styles()`；仓库内未发现既有品牌资产、设计稿或截图基线。
 
@@ -37,12 +37,14 @@
 - Typography: Microsoft YaHei UI；标题 28/700，分区 19–20/700，正文 13–14/500，日志使用 Consolas。
 - Spacing/layout rhythm: 4px 基础节奏；页面 24–36px，卡片 16–28px，控件间距 8–12px。
 - Shape/radius/elevation: 页面卡片 16px，行卡片 12px，按钮 9px，输入框 10px；使用 1px 冷色边框和顶部高光模拟轻量层次。
-- Motion: 不做持续动画；按钮点击后保留约 180ms 高亮反馈。
+- Motion: 除一次性启动视频外不做持续动画；启动视频仅在应用打开时播放并锁定页面，按钮点击后保留约 180ms 高亮反馈。
 - Imagery/iconography: 应用身份统一使用 assets/OIP.webp 衍生的多尺寸 assets/app_icon.ico；界面操作仍依靠文字、颜色和状态标签，不额外引入图标库。
 
 ## Components
 - Existing components to reuse: `card`、`rowCard`、`accentButton`、`secondaryButton`、`dangerButton`、compact 属性、标题/提示标签、输入控件与滚动区。
 - New/changed components: 全局按钮点击闪烁反馈；统一深色输入框、下拉列表、滚动条、复选框、对话框按钮和焦点环；统一窗口标题、应用元数据与猫咪图标。
+- Startup animation: 启动视频占满整个应用内容区且播放完成前不可操作；未配置或输入 `haqi` 时播放开头 5 秒，输入 `hajimi` 时播放开头 0.5 秒。视频缺失、无法解码或播放超时必须自动进入首页，不能永久锁住应用。
+- Startup animation control: 首页“哈气”按钮紧邻“导出项目配置”右侧，复用 secondary 按钮与深色输入弹窗；设置写入项目配置，随项目配置导出和导入。
 - Variants and states: primary/secondary/danger/timer-active；default/hover/pressed/focus/disabled/clickFlash。
 - Token/component ownership: 色板和组件状态集中在 `MainWindow.apply_styles()`；瞬时交互反馈由应用级按钮事件过滤器负责。
 - Exclusive device operation: Connecting and pairing use amber busy buttons and temporarily disable every device-row action to prevent concurrent operations.
@@ -66,6 +68,7 @@
 
 ## Interaction states
 - Loading: 连接/配对时目标按钮显示“正在连接...”或“正在配对...”，使用琥珀色强调，并临时锁定全部设备行操作。
+- Startup loading: 窗口首次显示即进入全页视频遮罩，实际开始播放后按配置计时 0.5 秒或 5 秒，结束后一次性切换到首页。
 - Empty: 空列表使用低强调提示，居中显示。
 - Error: 红色危险语义与系统弹窗，错误文字保持高对比。
 - Success: 青绿色状态与正常主按钮，不使用大面积成功色。
@@ -80,7 +83,7 @@
 ## Implementation constraints
 - Framework/styling system: Python 3、PySide6、单文件 `main.py`、Qt Style Sheet。
 - Design-token constraints: 不引入新依赖；颜色集中维护，避免页面内联颜色。
-- Performance constraints: 点击反馈只更新单个按钮属性；不增加持续定时器或背景动画。
+- Performance constraints: 点击反馈只更新单个按钮属性；启动媒体与两个单次定时器仅在启动阶段工作，结束或关闭窗口时必须停止，不增加常驻背景动画。
 - Compatibility constraints: Windows 11/Qt Fusion 风格、PyInstaller 单文件打包、中文字体回退；版本只在 main.py 的 APP_VERSION 定义，窗口标题和 EXE 名称由其派生。
 - Test/screenshot expectations: 单元测试覆盖按钮反馈、应用名称、版本和窗口图标；以首页、扫描页和终端页离屏截图进行视觉检查。
 

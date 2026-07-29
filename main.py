@@ -12,8 +12,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, TextIO
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QTextCharFormat, QTextCursor
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -46,6 +48,12 @@ APP_VERSION = "V1.1"
 APP_NAME_PREFIX = "BLE上位机-所属宗门南北绿豆宗"
 APP_DISPLAY_NAME = f"{APP_NAME_PREFIX}-{APP_VERSION}"
 APP_ICON_RESOURCE = Path("assets") / "app_icon.ico"
+STARTUP_VIDEO_SHORT_RESOURCE = Path("assets") / "startup_animation_short.mp4"
+STARTUP_VIDEO_FULL_RESOURCE = Path("assets") / "startup_animation_full.mp4"
+STARTUP_ANIMATION_DEFAULT_MS = 5000
+STARTUP_ANIMATION_SHORT_MS = 500
+STARTUP_ANIMATION_FULL_MS = 5000
+STARTUP_ANIMATION_SETTING_KEY = "startup_animation_ms"
 
 SEND_MODES = ("HEX", "UTF-8", "字符串")
 MAX_VISIBLE_LOG_BYTES = 10 * 1024 * 1024
@@ -222,6 +230,16 @@ def default_project_configs() -> list[ProjectConfig]:
         ProjectConfig("DE26", MATCH_TYPE_NAME_PREFIX, "TLG"),
         ProjectConfig("TEST", MATCH_TYPE_ALL, ""),
     ]
+
+
+def normalize_startup_animation_ms(value: object) -> int:
+    try:
+        duration_ms = int(value)
+    except (TypeError, ValueError):
+        return STARTUP_ANIMATION_DEFAULT_MS
+    if duration_ms in (STARTUP_ANIMATION_SHORT_MS, STARTUP_ANIMATION_FULL_MS):
+        return duration_ms
+    return STARTUP_ANIMATION_DEFAULT_MS
 
 
 def current_time_text() -> str:
@@ -998,12 +1016,101 @@ class BleController(QObject):
             self._loop.close()
 
 
+class StartupVideoPage(QWidget):
+    finished = Signal()
+
+    def __init__(self, short_video_path: Path, full_video_path: Path) -> None:
+        super().__init__()
+        self.setObjectName("startupVideoPage")
+        self._video_paths = {
+            STARTUP_ANIMATION_SHORT_MS: short_video_path,
+            STARTUP_ANIMATION_FULL_MS: full_video_path,
+        }
+        self._finished = True
+        self._duration_ms = STARTUP_ANIMATION_DEFAULT_MS
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.video_widget = QVideoWidget()
+        self.video_widget.setObjectName("startupVideo")
+        self.video_widget.setAspectRatioMode(
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding
+        )
+        layout.addWidget(self.video_widget)
+
+        self.audio_output = QAudioOutput(self)
+        self.player = QMediaPlayer(self)
+        self.player.setAudioOutput(self.audio_output)
+        self.player.setVideoOutput(self.video_widget)
+        self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self.player.errorOccurred.connect(self._on_player_error)
+
+        self._duration_timer = QTimer(self)
+        self._duration_timer.setSingleShot(True)
+        self._duration_timer.timeout.connect(self._finish)
+
+        self._safety_timer = QTimer(self)
+        self._safety_timer.setSingleShot(True)
+        self._safety_timer.timeout.connect(self._finish)
+
+    def play_for(self, duration_ms: int) -> None:
+        self.stop()
+        self._finished = False
+        self._duration_ms = normalize_startup_animation_ms(duration_ms)
+        video_path = self._video_paths[self._duration_ms]
+        if not video_path.is_file():
+            QTimer.singleShot(0, self._finish)
+            return
+
+        self.player.setPosition(0)
+        self.player.setSource(QUrl.fromLocalFile(str(video_path)))
+        self._safety_timer.start(self._duration_ms + 5000)
+        self.player.play()
+
+    def stop(self) -> None:
+        self._duration_timer.stop()
+        self._safety_timer.stop()
+        self.player.stop()
+
+    def _on_playback_state_changed(
+        self,
+        state: QMediaPlayer.PlaybackState,
+    ) -> None:
+        if (
+            not self._finished
+            and state == QMediaPlayer.PlaybackState.PlayingState
+            and not self._duration_timer.isActive()
+        ):
+            self._duration_timer.start(self._duration_ms)
+
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status in (
+            QMediaPlayer.MediaStatus.EndOfMedia,
+            QMediaPlayer.MediaStatus.InvalidMedia,
+        ):
+            self._finish()
+
+    def _on_player_error(self, *_args: object) -> None:
+        self._finish()
+
+    def _finish(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self.stop()
+        self.finished.emit()
+
+
 class HomePage(QWidget):
     def __init__(
         self,
         on_open_project: Callable[[str], None],
         on_add_project: Callable[[], None],
         on_export_projects: Callable[[], None],
+        on_hachi: Callable[[], None],
         on_edit_project: Callable[[str], None],
         on_delete_project: Callable[[str], None],
         projects_file: Path,
@@ -1032,19 +1139,24 @@ class HomePage(QWidget):
         self.projects_layout.setSpacing(12)
         card_layout.addLayout(self.projects_layout)
 
-        actions = QHBoxLayout()
-        add_button = QPushButton("新增项目")
-        add_button.setObjectName("accentButton")
-        add_button.clicked.connect(on_add_project)
+        self.actions_layout = QHBoxLayout()
+        self.add_button = QPushButton("新增项目")
+        self.add_button.setObjectName("accentButton")
+        self.add_button.clicked.connect(on_add_project)
 
-        export_button = QPushButton("导出项目配置")
-        export_button.setObjectName("secondaryButton")
-        export_button.clicked.connect(on_export_projects)
+        self.export_button = QPushButton("导出项目配置")
+        self.export_button.setObjectName("secondaryButton")
+        self.export_button.clicked.connect(on_export_projects)
 
-        actions.addWidget(add_button)
-        actions.addWidget(export_button)
-        actions.addStretch()
-        card_layout.addLayout(actions)
+        self.hachi_button = QPushButton("哈气")
+        self.hachi_button.setObjectName("secondaryButton")
+        self.hachi_button.clicked.connect(on_hachi)
+
+        self.actions_layout.addWidget(self.add_button)
+        self.actions_layout.addWidget(self.export_button)
+        self.actions_layout.addWidget(self.hachi_button)
+        self.actions_layout.addStretch()
+        card_layout.addLayout(self.actions_layout)
 
         self.hint = QLabel(f"项目配置文件: {projects_file}")
         self.hint.setObjectName("hintLabel")
@@ -2019,6 +2131,8 @@ class MainWindow(QMainWindow):
         self._projects: list[ProjectConfig] = []
         self._current_project: ProjectConfig | None = None
         self._scan_running = False
+        self._startup_animation_ms = STARTUP_ANIMATION_DEFAULT_MS
+        self._startup_animation_started = False
         self._clear_logs_on_next_connect = True
         self._stay_on_scan_after_connect_address: str | None = None
         self._active_device: DeviceRecord | None = None
@@ -2050,10 +2164,16 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
 
+        self.startup_page = StartupVideoPage(
+            get_resource_path(STARTUP_VIDEO_SHORT_RESOURCE),
+            get_resource_path(STARTUP_VIDEO_FULL_RESOURCE),
+        )
+        self.startup_page.finished.connect(self.on_startup_animation_finished)
         self.home_page = HomePage(
             self.open_project,
             self.add_project,
             self.export_projects,
+            self.configure_startup_animation,
             self.edit_project,
             self.delete_project,
             self.projects_path,
@@ -2087,6 +2207,7 @@ class MainWindow(QMainWindow):
         ):
             checkbox.toggled.connect(self.on_log_options_changed)
 
+        self.stack.addWidget(self.startup_page)
         self.stack.addWidget(self.home_page)
         self.stack.addWidget(self.scan_page)
         self.stack.addWidget(self.terminal_page)
@@ -2095,10 +2216,28 @@ class MainWindow(QMainWindow):
         self.home_page.set_projects(self._projects)
         self.show_home()
         self.load_commands(show_feedback=False, show_missing=False, startup=True)
+        self.stack.setCurrentWidget(self.startup_page)
 
     @staticmethod
     def _with_time(text: str) -> str:
         return f"[{current_time_text()}] {text}"
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._startup_animation_started:
+            return
+        self._startup_animation_started = True
+        QTimer.singleShot(0, self.start_startup_animation)
+
+    def start_startup_animation(self) -> None:
+        if self._closing:
+            return
+        self.stack.setCurrentWidget(self.startup_page)
+        self.startup_page.play_for(self._startup_animation_ms)
+
+    def on_startup_animation_finished(self) -> None:
+        if not self._closing:
+            self.show_home()
 
     def load_project_configs(self) -> list[ProjectConfig]:
         defaults = default_project_configs()
@@ -2115,6 +2254,12 @@ class MainWindow(QMainWindow):
 
         try:
             raw_data = json.loads(self.projects_path.read_text(encoding="utf-8"))
+            if isinstance(raw_data, dict):
+                settings = raw_data.get("settings", {})
+                if isinstance(settings, dict):
+                    self._startup_animation_ms = normalize_startup_animation_ms(
+                        settings.get(STARTUP_ANIMATION_SETTING_KEY)
+                    )
             raw_projects = raw_data.get("projects", raw_data) if isinstance(raw_data, dict) else raw_data
             if not isinstance(raw_projects, list):
                 raise ValueError("项目配置文件格式应为列表或包含 projects 列表的对象。")
@@ -2143,6 +2288,9 @@ class MainWindow(QMainWindow):
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         data = {
             "projects": [project.to_dict() for project in projects],
+            "settings": {
+                STARTUP_ANIMATION_SETTING_KEY: self._startup_animation_ms,
+            },
         }
         self.projects_path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
@@ -2162,6 +2310,38 @@ class MainWindow(QMainWindow):
 
     def export_projects(self) -> None:
         self.save_project_configs(show_feedback=True)
+
+    def configure_startup_animation(self) -> None:
+        code, accepted = QInputDialog.getText(
+            self,
+            "哈气",
+            "请输入口令：",
+            QLineEdit.EchoMode.Normal,
+        )
+        if not accepted:
+            return
+
+        normalized_code = code.strip().casefold()
+        if normalized_code == "hajimi":
+            duration_ms = STARTUP_ANIMATION_SHORT_MS
+            duration_text = "0.5 秒"
+        elif normalized_code == "haqi":
+            duration_ms = STARTUP_ANIMATION_FULL_MS
+            duration_text = "5 秒"
+        else:
+            QMessageBox.warning(self, "哈气", "口令不正确。")
+            return
+
+        previous_duration_ms = self._startup_animation_ms
+        self._startup_animation_ms = duration_ms
+        if not self.save_project_configs(show_feedback=False):
+            self._startup_animation_ms = previous_duration_ms
+            return
+        QMessageBox.information(
+            self,
+            "哈气",
+            f"已保存，以后启动软件时将播放 {duration_text} 动画。",
+        )
 
     def _find_project(self, name: str) -> ProjectConfig | None:
         for project in self._projects:
@@ -2238,6 +2418,10 @@ class MainWindow(QMainWindow):
             QMessageBox,
             QInputDialog {
                 background: #070B14;
+            }
+            QWidget#startupVideoPage,
+            QVideoWidget#startupVideo {
+                background: #000000;
             }
             QLabel,
             QCheckBox {
@@ -3102,6 +3286,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
+        self.startup_page.stop()
         self.stop_scan_updates(clear_devices=False)
         self._close_rx_log_capture()
         self.controller.shutdown()

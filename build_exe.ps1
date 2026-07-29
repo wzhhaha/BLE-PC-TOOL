@@ -23,7 +23,18 @@ if (-not (Test-Path $iconPath)) {
     throw "未找到应用图标: $iconPath"
 }
 
+$startupVideoShortPath = Join-Path $projectRoot "assets\startup_animation_short.mp4"
+$startupVideoFullPath = Join-Path $projectRoot "assets\startup_animation_full.mp4"
+if (-not (Test-Path $startupVideoShortPath)) {
+    throw "未找到 0.5 秒启动动画: $startupVideoShortPath"
+}
+if (-not (Test-Path $startupVideoFullPath)) {
+    throw "未找到 5 秒启动动画: $startupVideoFullPath"
+}
+
 $iconDataArgument = "$iconPath;assets"
+$startupVideoShortDataArgument = "$startupVideoShortPath;assets"
+$startupVideoFullDataArgument = "$startupVideoFullPath;assets"
 $entryPoint = "main.py"
 $commonArguments = @(
     "--noconsole",
@@ -31,6 +42,8 @@ $commonArguments = @(
     "--name", $appName,
     "--icon", $iconPath,
     "--add-data", $iconDataArgument,
+    "--add-data", $startupVideoShortDataArgument,
+    "--add-data", $startupVideoFullDataArgument,
     "--clean",
     "--collect-submodules", "bleak",
     "--collect-submodules", "winrt"
@@ -52,5 +65,7 @@ Write-Host "更稳的做法是先执行: .\.venv\Scripts\python.exe -m pip insta
     --hidden-import "PySide6.QtCore" `
     --hidden-import "PySide6.QtGui" `
     --hidden-import "PySide6.QtWidgets" `
+    --hidden-import "PySide6.QtMultimedia" `
+    --hidden-import "PySide6.QtMultimediaWidgets" `
     $entryPoint
 exit $LASTEXITCODE

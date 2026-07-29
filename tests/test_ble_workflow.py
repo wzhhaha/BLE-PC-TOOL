@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import unittest
 from pathlib import Path
@@ -101,6 +102,12 @@ class BleWorkflowTests(unittest.TestCase):
         self.assertTrue(window.windowIcon().availableSizes())
         self.assertTrue(main.get_resource_path(main.APP_ICON_RESOURCE).is_file())
         self.assertTrue(
+            main.get_resource_path(main.STARTUP_VIDEO_SHORT_RESOURCE).is_file()
+        )
+        self.assertTrue(
+            main.get_resource_path(main.STARTUP_VIDEO_FULL_RESOURCE).is_file()
+        )
+        self.assertTrue(
             any(
                 label.objectName() == "titleLabel" and label.text() == expected_name
                 for label in window.home_page.findChildren(QLabel)
@@ -111,11 +118,120 @@ class BleWorkflowTests(unittest.TestCase):
         self.assertIn("APP_VERSION", build_script)
         self.assertIn("APP_NAME_PREFIX", build_script)
         self.assertNotIn(main.APP_VERSION, build_script)
+        self.assertIn("startup_animation_short.mp4", build_script)
+        self.assertIn("startup_animation_full.mp4", build_script)
+        self.assertIn("PySide6.QtMultimedia", build_script)
+        self.assertIn("PySide6.QtMultimediaWidgets", build_script)
 
         build_launcher = Path("build_dist.bat").read_text(encoding="utf-8")
         self.assertIn("build_exe.ps1", build_launcher)
         self.assertIn("-ExecutionPolicy Bypass", build_launcher)
         self.assertIn("BLE_BUILD_NO_PAUSE", build_launcher)
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_home_hachi_button_follows_project_export(self):
+        window = main.MainWindow()
+
+        export_index = window.home_page.actions_layout.indexOf(
+            window.home_page.export_button
+        )
+        hachi_index = window.home_page.actions_layout.indexOf(
+            window.home_page.hachi_button
+        )
+        self.assertEqual(window.home_page.hachi_button.text(), "哈气")
+        self.assertEqual(hachi_index, export_index + 1)
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_hachi_codes_select_and_save_startup_duration(self):
+        window = main.MainWindow()
+
+        for code, expected_duration in (
+            ("hajimi", main.STARTUP_ANIMATION_SHORT_MS),
+            ("haqi", main.STARTUP_ANIMATION_FULL_MS),
+        ):
+            with (
+                patch.object(main.QInputDialog, "getText", return_value=(code, True)),
+                patch.object(
+                    window,
+                    "save_project_configs",
+                    return_value=True,
+                ) as save,
+                patch.object(main.QMessageBox, "information"),
+            ):
+                window.configure_startup_animation()
+            self.assertEqual(window._startup_animation_ms, expected_duration)
+            save.assert_called_once_with(show_feedback=False)
+
+        with (
+            patch.object(main.QInputDialog, "getText", return_value=("wrong", True)),
+            patch.object(window, "save_project_configs") as save,
+            patch.object(main.QMessageBox, "warning") as warning,
+        ):
+            window.configure_startup_animation()
+        save.assert_not_called()
+        warning.assert_called_once()
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_startup_duration_defaults_and_round_trips_in_project_config(self):
+        self.assertEqual(
+            main.normalize_startup_animation_ms(None),
+            main.STARTUP_ANIMATION_DEFAULT_MS,
+        )
+        self.assertEqual(
+            main.normalize_startup_animation_ms("invalid"),
+            main.STARTUP_ANIMATION_DEFAULT_MS,
+        )
+
+        window = main.MainWindow()
+        window._startup_animation_ms = main.STARTUP_ANIMATION_SHORT_MS
+        with (
+            patch.object(Path, "mkdir"),
+            patch.object(Path, "write_text") as write_text,
+        ):
+            window._write_project_file(window._projects)
+
+        exported = json.loads(write_text.call_args.args[0])
+        self.assertEqual(
+            exported["settings"][main.STARTUP_ANIMATION_SETTING_KEY],
+            main.STARTUP_ANIMATION_SHORT_MS,
+        )
+
+        window._startup_animation_ms = main.STARTUP_ANIMATION_DEFAULT_MS
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch.object(
+                Path,
+                "read_text",
+                return_value=json.dumps(exported, ensure_ascii=False),
+            ),
+        ):
+            loaded_projects = window.load_project_configs()
+        self.assertTrue(loaded_projects)
+        self.assertEqual(
+            window._startup_animation_ms,
+            main.STARTUP_ANIMATION_SHORT_MS,
+        )
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_startup_page_blocks_until_selected_duration_finishes(self):
+        window = main.MainWindow()
+        window._startup_animation_ms = main.STARTUP_ANIMATION_SHORT_MS
+
+        with patch.object(window.startup_page, "play_for") as play_for:
+            window.start_startup_animation()
+        self.assertIs(window.stack.currentWidget(), window.startup_page)
+        play_for.assert_called_once_with(main.STARTUP_ANIMATION_SHORT_MS)
+
+        window.on_startup_animation_finished()
+        self.assertIs(window.stack.currentWidget(), window.home_page)
 
         window.controller.shutdown()
         window.deleteLater()

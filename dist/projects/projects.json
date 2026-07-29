@@ -15,5 +15,8 @@
       "match_type": "all",
       "match_value": ""
     }
-  ]
+  ],
+  "settings": {
+    "startup_animation_ms": 500
+  }
 }
