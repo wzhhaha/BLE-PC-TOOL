@@ -84,6 +84,24 @@ class BleWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_project_id_survives_rename_and_serialization(self):
+        project = main.ProjectConfig(
+            name="Original",
+            match_type=main.MATCH_TYPE_NAME_CONTAINS,
+            match_value="BLE",
+            project_id="stable-project-id",
+        )
+        renamed = main.ProjectConfig(
+            name="Renamed",
+            match_type=project.match_type,
+            match_value=project.match_value,
+            project_id=project.project_id,
+        ).normalized()
+        restored = main.ProjectConfig.from_dict(renamed.to_dict())
+
+        self.assertEqual(restored.project_id, "stable-project-id")
+        self.assertEqual(restored.name, "Renamed")
+
     def test_application_metadata_version_and_icon_share_one_source(self):
         expected_name = f"{main.APP_NAME_PREFIX}-{main.APP_VERSION}"
         self.assertRegex(main.APP_VERSION, r"^V\d+\.\d+$")
@@ -134,14 +152,14 @@ class BleWorkflowTests(unittest.TestCase):
     def test_home_hachi_button_follows_project_export(self):
         window = main.MainWindow()
 
-        export_index = window.home_page.actions_layout.indexOf(
-            window.home_page.export_button
+        upload_index = window.home_page.actions_layout.indexOf(
+            window.home_page.cloud_upload_button
         )
         hachi_index = window.home_page.actions_layout.indexOf(
             window.home_page.hachi_button
         )
         self.assertEqual(window.home_page.hachi_button.text(), "哈气")
-        self.assertEqual(hachi_index, export_index + 1)
+        self.assertEqual(hachi_index, upload_index + 1)
 
         window.controller.shutdown()
         window.deleteLater()
@@ -890,18 +908,37 @@ class BleWorkflowTests(unittest.TestCase):
             window.terminal_page.load_command_configs([expected])
             window.terminal_page.set_tx_log_options(expected_options)
 
-            with patch.object(main.QMessageBox, "information"):
+            with (
+                patch.object(main.QMessageBox, "information"),
+                patch.object(
+                    main.QFileDialog,
+                    "getSaveFileName",
+                    return_value=(str(commands_path), "WZH BLE命令列表 (*.txt)"),
+                ),
+            ):
                 window.export_commands()
 
-            self.assertEqual(
+            item_type, payload = main.decode_document(
                 commands_path.read_text(encoding="utf-8"),
-                "# BLE_TOOL_LOG_OPTIONS\t0\t1\t0\nUTF-8\t750\thello",
+                "COMMAND_LIST",
             )
+            self.assertEqual(item_type, "COMMAND_LIST")
+            self.assertEqual(payload["displayOptions"], {
+                "showTimestamp": False,
+                "showHex": True,
+                "showUtf8": False,
+            })
+            self.assertEqual(payload["commands"][0]["content"], "hello")
 
             window.terminal_page.load_command_configs([])
             window.terminal_page.set_tx_log_options(main.TxLogOptions())
             window.load_commands(show_feedback=False, show_missing=False)
-            self.assertEqual(window.terminal_page.get_command_configs(), [expected])
+            loaded = window.terminal_page.get_command_configs()
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].mode, expected.mode)
+            self.assertEqual(loaded[0].interval_ms, expected.interval_ms)
+            self.assertEqual(loaded[0].content, expected.content)
+            self.assertTrue(loaded[0].label)
             self.assertEqual(
                 window.terminal_page.get_tx_log_options(),
                 expected_options,
@@ -912,16 +949,11 @@ class BleWorkflowTests(unittest.TestCase):
                 encoding="utf-8",
             )
             window.load_commands(show_feedback=False, show_missing=False)
-            self.assertEqual(
-                window.terminal_page.get_command_configs(),
-                [
-                    main.CommandConfig(
-                        mode="UTF-8",
-                        interval_ms=500,
-                        content="legacy-six-column",
-                    )
-                ],
-            )
+            legacy_loaded = window.terminal_page.get_command_configs()
+            self.assertEqual(len(legacy_loaded), 1)
+            self.assertEqual(legacy_loaded[0].mode, "UTF-8")
+            self.assertEqual(legacy_loaded[0].interval_ms, 500)
+            self.assertEqual(legacy_loaded[0].content, "legacy-six-column")
             self.assertEqual(
                 window.terminal_page.get_tx_log_options(),
                 main.TxLogOptions(False, False, True),

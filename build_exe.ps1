@@ -32,15 +32,15 @@ if (-not (Test-Path $startupVideoFullPath)) {
     throw "未找到 5 秒启动动画: $startupVideoFullPath"
 }
 
-$iconDataArgument = "$iconPath;assets"
-$startupVideoShortDataArgument = "$startupVideoShortPath;assets"
-$startupVideoFullDataArgument = "$startupVideoFullPath;assets"
+$iconDataArgument = "assets\app_icon.ico;assets"
+$startupVideoShortDataArgument = "assets\startup_animation_short.mp4;assets"
+$startupVideoFullDataArgument = "assets\startup_animation_full.mp4;assets"
 $entryPoint = "main.py"
 $commonArguments = @(
     "--noconsole",
     "--onefile",
     "--name", $appName,
-    "--icon", $iconPath,
+    "--icon", "assets\app_icon.ico",
     "--add-data", $iconDataArgument,
     "--add-data", $startupVideoShortDataArgument,
     "--add-data", $startupVideoFullDataArgument,

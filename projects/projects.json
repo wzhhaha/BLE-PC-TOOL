@@ -1,14 +1,39 @@
 {
   "projects": [
     {
+      "id": "b0fdc93b-983b-4241-9d8c-0744ec025b4c",
       "name": "DE26",
       "match_type": "name_prefix",
-      "match_value": "TLG"
+      "match_value": "TLG",
+      "display_options": {
+        "showTimestamp": true,
+        "showHex": true,
+        "showUtf8": false
+      },
+      "commands": [
+        {
+          "id": "command-1",
+          "label": "命令 1",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        }
+      ]
     },
     {
+      "id": "803ea9ef-48f6-49e1-ad9d-787ebf2701d7",
       "name": "TEST",
       "match_type": "all",
-      "match_value": ""
+      "match_value": "",
+      "display_options": {
+        "showTimestamp": true,
+        "showHex": true,
+        "showUtf8": false
+      },
+      "commands": []
     }
-  ]
+  ],
+  "settings": {
+    "startup_animation_ms": 500
+  }
 }

@@ -1,0 +1,49 @@
+# WZH_BLE_PROJECT_BUNDLE_V1
+{
+  "projects": [
+    {
+      "id": "3f7f4e53-b522-469c-9f28-0da86c23cba1",
+      "name": "DE26",
+      "matchType": "name_contains",
+      "matchValue": "TLG",
+      "displayOptions": {
+        "showTimestamp": true,
+        "showHex": true,
+        "showUtf8": false
+      },
+      "commands": [
+        {
+          "id": "command-1",
+          "label": "命令 1",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        }
+      ]
+    },
+    {
+      "id": "f40a7412-cdd8-4c10-b76d-92df161bf56d",
+      "name": "哥布林皇帝",
+      "matchType": "all",
+      "matchValue": "",
+      "displayOptions": {
+        "showTimestamp": true,
+        "showHex": true,
+        "showUtf8": false
+      },
+      "commands": []
+    },
+    {
+      "id": "f07ac0c9-baad-455c-a60c-25c950e0434d",
+      "name": "顶级修仙宗门-南北绿豆宗",
+      "matchType": "all",
+      "matchValue": "",
+      "displayOptions": {
+        "showTimestamp": true,
+        "showHex": true,
+        "showUtf8": false
+      },
+      "commands": []
+    }
+  ]
+}

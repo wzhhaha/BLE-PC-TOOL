@@ -1,0 +1,10 @@
+﻿
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local account/session state (contains a DPAPI-protected bearer token)
+ble_cloud_settings.json
+
+# Automatic local backups created before replace/merge imports
+backups/

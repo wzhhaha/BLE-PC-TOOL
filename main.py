@@ -7,10 +7,11 @@ import json
 import re
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, TextIO
+from uuid import uuid4
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QTextCharFormat, QTextCursor
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -42,6 +44,17 @@ from PySide6.QtWidgets import (
 )
 
 from bleak import BleakClient, BleakScanner
+from ble_cloud import (
+    COMMAND_LIST_MAGIC,
+    CloudClient,
+    CloudError,
+    cloud_mode_to_pc,
+    decode_document,
+    display_options_from_json,
+    display_options_to_json,
+    encode_document,
+    pc_mode_to_cloud,
+)
 
 
 APP_VERSION = "V1.1"
@@ -101,6 +114,7 @@ class ProjectConfig:
     name: str
     match_type: str = MATCH_TYPE_ALL
     match_value: str = ""
+    project_id: str = field(default_factory=lambda: str(uuid4()))
 
     def normalized(self) -> "ProjectConfig":
         name = self.name.strip()
@@ -108,7 +122,12 @@ class ProjectConfig:
         match_value = self.match_value.strip()
         if match_type == MATCH_TYPE_ALL:
             match_value = ""
-        return ProjectConfig(name=name, match_type=match_type, match_value=match_value)
+        return ProjectConfig(
+            name=name,
+            match_type=match_type,
+            match_value=match_value,
+            project_id=self.project_id.strip() or str(uuid4()),
+        )
 
     def validate(self) -> None:
         if not self.name.strip():
@@ -121,6 +140,7 @@ class ProjectConfig:
     def to_dict(self) -> dict[str, str]:
         normalized = self.normalized()
         return {
+            "id": normalized.project_id,
             "name": normalized.name,
             "match_type": normalized.match_type,
             "match_value": normalized.match_value,
@@ -134,6 +154,7 @@ class ProjectConfig:
             name=str(data.get("name", "")).strip(),
             match_type=str(data.get("match_type", MATCH_TYPE_ALL)).strip(),
             match_value=str(data.get("match_value", "")).strip(),
+            project_id=str(data.get("id", "")).strip() or str(uuid4()),
         ).normalized()
         config.validate()
         return config
@@ -184,6 +205,7 @@ class CommandConfig:
     mode: str
     interval_ms: int
     content: str
+    label: str = ""
 
 
 def get_app_directory() -> Path:
@@ -227,8 +249,8 @@ def normalize_mac_fragment(value: str) -> str:
 
 def default_project_configs() -> list[ProjectConfig]:
     return [
-        ProjectConfig("DE26", MATCH_TYPE_NAME_PREFIX, "TLG"),
-        ProjectConfig("TEST", MATCH_TYPE_ALL, ""),
+        ProjectConfig("DE26", MATCH_TYPE_NAME_PREFIX, "TLG", "DE26"),
+        ProjectConfig("TEST", MATCH_TYPE_ALL, "", "TEST"),
     ]
 
 
@@ -1104,12 +1126,112 @@ class StartupVideoPage(QWidget):
         self.finished.emit()
 
 
+class CloudAccountDialog(QDialog):
+    def __init__(self, client: CloudClient, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.client = client
+        self.setObjectName("appDialog")
+        self.setWindowTitle("BLE 云端账户")
+        self.resize(500, 360)
+
+        layout = QVBoxLayout(self)
+        self.status_label = QLabel()
+        self.status_label.setObjectName("sectionLabel")
+        layout.addWidget(self.status_label)
+
+        warning = QLabel(
+            "安全警告：当前服务器使用 HTTP，公网中的账号、密码和会话可能被窃听。"
+            "请勿在不可信网络登录，并尽快为服务器配置 HTTPS。"
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet(
+            "color:#FBBF24;background:#2A1F0B;border:1px solid #7C5B15;"
+            "border-radius:8px;padding:8px;"
+        )
+        layout.addWidget(warning)
+
+        form = QFormLayout()
+        self.server_input = QLineEdit(client.server_url)
+        self.login_type_box = QComboBox()
+        self.login_type_box.addItem("账号登录", "username")
+        self.login_type_box.addItem("邮箱登录", "email")
+        self.identifier_input = QLineEdit()
+        self.identifier_input.setPlaceholderText("账号")
+        self.password_input = QLineEdit()
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_input.setPlaceholderText("密码")
+        form.addRow("服务器", self.server_input)
+        form.addRow("登录方式", self.login_type_box)
+        form.addRow("账号/邮箱", self.identifier_input)
+        form.addRow("密码", self.password_input)
+        layout.addLayout(form)
+
+        button_row = QHBoxLayout()
+        self.login_button = QPushButton("登录")
+        self.login_button.setObjectName("accentButton")
+        self.login_button.clicked.connect(self.login)
+        self.logout_button = QPushButton("退出登录")
+        self.logout_button.setObjectName("dangerButton")
+        self.logout_button.clicked.connect(self.logout)
+        self.save_server_button = QPushButton("保存服务器地址")
+        self.save_server_button.setObjectName("secondaryButton")
+        self.save_server_button.clicked.connect(self.save_server)
+        close_button = QPushButton("关闭")
+        close_button.clicked.connect(self.accept)
+        button_row.addWidget(self.login_button)
+        button_row.addWidget(self.logout_button)
+        button_row.addWidget(self.save_server_button)
+        button_row.addStretch()
+        button_row.addWidget(close_button)
+        layout.addLayout(button_row)
+        self.refresh_status()
+
+    def refresh_status(self) -> None:
+        if self.client.is_logged_in:
+            self.status_label.setText(f"已登录：{self.client.username}")
+        else:
+            self.status_label.setText("当前为离线模式（BLE与本地文件功能可正常使用）")
+        self.logout_button.setEnabled(self.client.is_logged_in)
+
+    def save_server(self) -> bool:
+        try:
+            self.client.set_server_url(self.server_input.text())
+        except (ValueError, CloudError) as exc:
+            QMessageBox.warning(self, "服务器设置", str(exc))
+            return False
+        QMessageBox.information(self, "服务器设置", "服务器地址已保存。")
+        return True
+
+    def login(self) -> None:
+        try:
+            self.client.set_server_url(self.server_input.text())
+            self.client.login(
+                self.identifier_input.text().strip(),
+                self.password_input.text(),
+                str(self.login_type_box.currentData()),
+            )
+        except (ValueError, CloudError) as exc:
+            QMessageBox.critical(self, "登录失败", str(exc))
+            return
+        self.password_input.clear()
+        self.refresh_status()
+        QMessageBox.information(self, "登录成功", f"欢迎，{self.client.username}。")
+
+    def logout(self) -> None:
+        self.client.logout()
+        self.refresh_status()
+
+
 class HomePage(QWidget):
     def __init__(
         self,
         on_open_project: Callable[[str], None],
         on_add_project: Callable[[], None],
+        on_account: Callable[[], None],
+        on_import_projects: Callable[[], None],
         on_export_projects: Callable[[], None],
+        on_cloud_import_projects: Callable[[], None],
+        on_cloud_upload_projects: Callable[[], None],
         on_hachi: Callable[[], None],
         on_edit_project: Callable[[str], None],
         on_delete_project: Callable[[str], None],
@@ -1140,11 +1262,19 @@ class HomePage(QWidget):
         card_layout.addLayout(self.projects_layout)
 
         self.actions_layout = QHBoxLayout()
+        self.account_button = QPushButton("账户 / 服务器")
+        self.account_button.setObjectName("secondaryButton")
+        self.account_button.clicked.connect(on_account)
+
         self.add_button = QPushButton("新增项目")
         self.add_button.setObjectName("accentButton")
         self.add_button.clicked.connect(on_add_project)
 
-        self.export_button = QPushButton("导出项目配置")
+        self.import_button = QPushButton("本地导入项目包")
+        self.import_button.setObjectName("secondaryButton")
+        self.import_button.clicked.connect(on_import_projects)
+
+        self.export_button = QPushButton("本地导出项目包")
         self.export_button.setObjectName("secondaryButton")
         self.export_button.clicked.connect(on_export_projects)
 
@@ -1152,8 +1282,20 @@ class HomePage(QWidget):
         self.hachi_button.setObjectName("secondaryButton")
         self.hachi_button.clicked.connect(on_hachi)
 
+        self.cloud_import_button = QPushButton("云端导入项目包")
+        self.cloud_import_button.setObjectName("secondaryButton")
+        self.cloud_import_button.clicked.connect(on_cloud_import_projects)
+
+        self.cloud_upload_button = QPushButton("上传项目包")
+        self.cloud_upload_button.setObjectName("accentButton")
+        self.cloud_upload_button.clicked.connect(on_cloud_upload_projects)
+
+        self.actions_layout.addWidget(self.account_button)
         self.actions_layout.addWidget(self.add_button)
+        self.actions_layout.addWidget(self.import_button)
         self.actions_layout.addWidget(self.export_button)
+        self.actions_layout.addWidget(self.cloud_import_button)
+        self.actions_layout.addWidget(self.cloud_upload_button)
         self.actions_layout.addWidget(self.hachi_button)
         self.actions_layout.addStretch()
         card_layout.addLayout(self.actions_layout)
@@ -1161,14 +1303,23 @@ class HomePage(QWidget):
         self.hint = QLabel(f"项目配置文件: {projects_file}")
         self.hint.setObjectName("hintLabel")
         self.hint.setWordWrap(True)
+        self.account_status = QLabel("离线模式")
+        self.account_status.setObjectName("hintLabel")
 
         layout.addWidget(title)
         layout.addWidget(subtitle)
         layout.addSpacing(14)
         layout.addWidget(card)
         layout.addSpacing(4)
+        layout.addWidget(self.account_status)
         layout.addWidget(self.hint)
         layout.addStretch()
+
+    def set_account_status(self, logged_in: bool, username: str = "") -> None:
+        if logged_in:
+            self.account_status.setText(f"云端：已登录 {username}")
+        else:
+            self.account_status.setText("云端：离线模式（本地BLE功能不受影响）")
 
     def set_projects(self, projects: list[ProjectConfig]) -> None:
         while self.projects_layout.count():
@@ -1235,6 +1386,7 @@ class ProjectDialog(QDialog):
         super().__init__(parent)
         self.setObjectName("appDialog")
         self._existing_names = existing_names or set()
+        self._project_id = project.project_id if project is not None else str(uuid4())
         self.setWindowTitle("项目配置")
         self.resize(420, 220)
 
@@ -1281,6 +1433,7 @@ class ProjectDialog(QDialog):
             name=self.name_input.text(),
             match_type=self.match_type_box.currentData(),
             match_value=self.match_value_input.text(),
+            project_id=self._project_id,
         ).normalized()
 
     def _update_match_hint(self) -> None:
@@ -1575,6 +1728,12 @@ class CommandRow(QFrame):
         self.mode_box.setFixedHeight(28)
         self.mode_box.setCurrentText("字符串")
 
+        self.label_input = QLineEdit()
+        self.label_input.setPlaceholderText("命令名称")
+        self.label_input.setProperty("compact", True)
+        self.label_input.setFixedWidth(100)
+        self.label_input.setFixedHeight(28)
+
         self.content_input = QLineEdit()
         self.content_input.setObjectName("commandInput")
         self.content_input.setPlaceholderText("命令内容")
@@ -1609,6 +1768,7 @@ class CommandRow(QFrame):
         self.delete_button.clicked.connect(lambda: self._on_remove(self))
 
         command_line.addWidget(self.mode_box)
+        command_line.addWidget(self.label_input)
         command_line.addWidget(self.content_input, 1)
         command_line.addWidget(self.interval_spin)
         command_line.addWidget(self.send_button)
@@ -1626,12 +1786,14 @@ class CommandRow(QFrame):
             self.mode_box.setCurrentText(config.mode)
         self.interval_spin.setValue(max(1, config.interval_ms))
         self.content_input.setText(config.content)
+        self.label_input.setText(config.label)
 
     def to_config(self) -> CommandConfig:
         return CommandConfig(
             mode=self.mode_box.currentText(),
             interval_ms=self.interval_spin.value(),
             content=self.content_input.text(),
+            label=self.label_input.text().strip(),
         )
 
     def set_connected(self, connected: bool) -> None:
@@ -1705,6 +1867,8 @@ class TerminalPage(QWidget):
         dispatch_payload: Callable[[bytes, bool], bool],
         on_import_commands,
         on_export_commands,
+        on_cloud_import_commands,
+        on_cloud_upload_commands,
     ) -> None:
         super().__init__()
         self.setObjectName("pageRoot")
@@ -1861,23 +2025,37 @@ class TerminalPage(QWidget):
         self.add_button.setFixedHeight(28)
         self.add_button.clicked.connect(self.handle_add_command_row)
 
-        self.import_button = QPushButton("导入")
+        self.import_button = QPushButton("本地导入")
         self.import_button.setObjectName("secondaryButton")
         self.import_button.setProperty("compact", True)
         self.import_button.setFixedHeight(28)
         self.import_button.clicked.connect(on_import_commands)
 
-        self.export_button = QPushButton("导出")
+        self.export_button = QPushButton("本地导出")
         self.export_button.setObjectName("secondaryButton")
         self.export_button.setProperty("compact", True)
         self.export_button.setFixedHeight(28)
         self.export_button.clicked.connect(on_export_commands)
+
+        self.cloud_import_button = QPushButton("云端导入")
+        self.cloud_import_button.setObjectName("secondaryButton")
+        self.cloud_import_button.setProperty("compact", True)
+        self.cloud_import_button.setFixedHeight(28)
+        self.cloud_import_button.clicked.connect(on_cloud_import_commands)
+
+        self.cloud_upload_button = QPushButton("上传云端")
+        self.cloud_upload_button.setObjectName("accentButton")
+        self.cloud_upload_button.setProperty("compact", True)
+        self.cloud_upload_button.setFixedHeight(28)
+        self.cloud_upload_button.clicked.connect(on_cloud_upload_commands)
 
         command_title_row.addWidget(command_title)
         command_title_row.addStretch()
         command_title_row.addWidget(self.add_button)
         command_title_row.addWidget(self.import_button)
         command_title_row.addWidget(self.export_button)
+        command_title_row.addWidget(self.cloud_import_button)
+        command_title_row.addWidget(self.cloud_upload_button)
 
         command_hint = QLabel(f"文件: {COMMANDS_FILE_NAME}")
         command_hint.setObjectName("hintLabel")
@@ -2129,6 +2307,9 @@ class MainWindow(QMainWindow):
         else:
             self.setWindowIcon(get_application_icon())
         self._projects: list[ProjectConfig] = []
+        self._project_commands: dict[
+            str, tuple[list[CommandConfig], TxLogOptions]
+        ] = {}
         self._current_project: ProjectConfig | None = None
         self._scan_running = False
         self._startup_animation_ms = STARTUP_ANIMATION_DEFAULT_MS
@@ -2141,6 +2322,7 @@ class MainWindow(QMainWindow):
         self._rx_log_path: Path | None = None
 
         self.app_dir = get_app_directory()
+        self.cloud = CloudClient(self.app_dir)
         self.commands_path = self.app_dir / COMMANDS_FILE_NAME
         self.projects_dir = self.app_dir / PROJECTS_DIR_NAME
         self.projects_path = self.projects_dir / PROJECTS_FILE_NAME
@@ -2172,7 +2354,11 @@ class MainWindow(QMainWindow):
         self.home_page = HomePage(
             self.open_project,
             self.add_project,
+            self.configure_cloud_account,
+            self.import_projects,
             self.export_projects,
+            self.cloud_import_projects,
+            self.cloud_upload_projects,
             self.configure_startup_animation,
             self.edit_project,
             self.delete_project,
@@ -2199,6 +2385,8 @@ class MainWindow(QMainWindow):
             self.dispatch_payload,
             self.import_commands,
             self.export_commands,
+            self.cloud_import_commands,
+            self.cloud_upload_commands,
         )
         for checkbox in (
             self.terminal_page.show_timestamp_checkbox,
@@ -2214,9 +2402,12 @@ class MainWindow(QMainWindow):
 
         self.apply_styles()
         self.home_page.set_projects(self._projects)
+        self._update_cloud_status()
+        self._load_initial_project_commands()
         self.show_home()
-        self.load_commands(show_feedback=False, show_missing=False, startup=True)
         self.stack.setCurrentWidget(self.startup_page)
+        if self.cloud.is_logged_in:
+            QTimer.singleShot(100, self._restore_cloud_session)
 
     @staticmethod
     def _with_time(text: str) -> str:
@@ -2238,6 +2429,343 @@ class MainWindow(QMainWindow):
     def on_startup_animation_finished(self) -> None:
         if not self._closing:
             self.show_home()
+
+    def _update_cloud_status(self) -> None:
+        self.home_page.set_account_status(
+            self.cloud.is_logged_in,
+            self.cloud.username,
+        )
+
+    def _restore_cloud_session(self) -> None:
+        self.cloud.restore()
+        self._update_cloud_status()
+
+    def configure_cloud_account(self) -> None:
+        CloudAccountDialog(self.cloud, self).exec()
+        self._update_cloud_status()
+
+    def _require_cloud_login(self) -> bool:
+        if self.cloud.is_logged_in:
+            return True
+        dialog = CloudAccountDialog(self.cloud, self)
+        dialog.exec()
+        self._update_cloud_status()
+        return self.cloud.is_logged_in
+
+    @staticmethod
+    def _command_to_json(command: CommandConfig, index: int) -> dict[str, object]:
+        return {
+            "id": f"command-{index + 1}",
+            "label": command.label or f"命令 {index + 1}",
+            "mode": pc_mode_to_cloud(command.mode),
+            "intervalMs": command.interval_ms,
+            "content": command.content,
+        }
+
+    @staticmethod
+    def _command_from_json(value: object, index: int) -> CommandConfig | None:
+        if not isinstance(value, dict):
+            return None
+        try:
+            interval_ms = max(1, int(value.get("intervalMs", value.get("interval_ms", 1000))))
+        except (TypeError, ValueError):
+            return None
+        mode = cloud_mode_to_pc(str(value.get("mode", "HEX")))
+        return CommandConfig(
+            mode=mode,
+            interval_ms=interval_ms,
+            content=str(value.get("content", "")),
+            label=str(value.get("label", "")).strip() or f"命令 {index + 1}",
+        )
+
+    @staticmethod
+    def _options_from_json(value: object) -> TxLogOptions:
+        show_timestamp, show_hex, show_utf8 = display_options_from_json(value)
+        return TxLogOptions(show_timestamp, show_hex, show_utf8)
+
+    def _snapshot_current_project(self, persist: bool = False) -> None:
+        if self._current_project is None or not hasattr(self, "terminal_page"):
+            return
+        self._project_commands[self._current_project.project_id] = (
+            self.terminal_page.get_command_configs(),
+            self.terminal_page.get_tx_log_options(),
+        )
+        if persist:
+            self.save_project_configs(show_feedback=False)
+
+    def _load_project_state(self, project_name: str) -> None:
+        project = self._find_project(project_name)
+        project_id = project.project_id if project is not None else project_name
+        commands, options = self._project_commands.get(
+            project_id,
+            ([], TxLogOptions()),
+        )
+        self.terminal_page.set_tx_log_options(options)
+        self.terminal_page.load_command_configs(
+            [
+                CommandConfig(item.mode, item.interval_ms, item.content, item.label)
+                for item in commands
+            ]
+        )
+
+    def _load_initial_project_commands(self) -> None:
+        if self._current_project is None:
+            self.terminal_page.load_command_configs([])
+            return
+        if self._current_project.project_id in self._project_commands:
+            self._load_project_state(self._current_project.name)
+            return
+        # 首次升级兼容：原全局 commands.txt 迁移到 DE26，但保留原文件作备份。
+        if self.commands_path.exists() and self._current_project.name == "DE26":
+            self.load_commands(show_feedback=False, show_missing=False, startup=True)
+            self._snapshot_current_project(persist=True)
+            return
+        self._load_project_state(self._current_project.name)
+
+    def _command_payload(self) -> dict[str, object]:
+        project_name = self._current_project.name if self._current_project else ""
+        project_id = self._current_project.project_id if self._current_project else ""
+        return {
+            "sourceProjectId": project_id or None,
+            "sourceProjectName": project_name or None,
+            "displayOptions": display_options_to_json(
+                self.terminal_page.get_tx_log_options()
+            ),
+            "commands": [
+                self._command_to_json(command, index)
+                for index, command in enumerate(self.terminal_page.get_command_configs())
+            ],
+        }
+
+    def _project_bundle_payload(self) -> dict[str, object]:
+        self._snapshot_current_project()
+        projects: list[dict[str, object]] = []
+        for project_index, project in enumerate(self._projects):
+            commands, options = self._project_commands.get(
+                project.project_id,
+                ([], TxLogOptions()),
+            )
+            projects.append(
+                {
+                    "id": project.project_id,
+                    "name": project.name,
+                    "matchType": project.match_type,
+                    "matchValue": project.match_value,
+                    "displayOptions": display_options_to_json(options),
+                    "commands": [
+                        self._command_to_json(command, command_index)
+                        for command_index, command in enumerate(commands)
+                    ],
+                }
+            )
+        return {"projects": projects}
+
+    def _preview_import(self, title: str, project_count: int, command_count: int) -> str | None:
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"检测到 {project_count} 个项目、{command_count} 条命令。")
+        box.setInformativeText(
+            "“替换”会先备份当前配置；“合并”会按项目名和命令内容去重，"
+            "同名项目默认保留本地设置。"
+        )
+        replace_button = box.addButton("替换", QMessageBox.ButtonRole.AcceptRole)
+        merge_button = box.addButton("合并", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is replace_button:
+            return "replace"
+        if box.clickedButton() is merge_button:
+            return "merge"
+        return None
+
+    def _backup_local_state(self) -> None:
+        backup_dir = self.app_dir / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_path = backup_dir / f"ble_projects_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        backup_path.write_text(
+            encode_document("PROJECT_BUNDLE", self._project_bundle_payload()),
+            encoding="utf-8",
+        )
+
+    def _apply_command_payload(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError("命令列表内容无效")
+        raw_commands = payload.get("commands", [])
+        if not isinstance(raw_commands, list):
+            raise ValueError("命令列表缺少 commands 数组")
+        imported = [
+            command
+            for index, value in enumerate(raw_commands)
+            if (command := self._command_from_json(value, index)) is not None
+        ]
+        action = self._preview_import("导入命令列表", 1, len(imported))
+        if action is None:
+            return
+        options = self._options_from_json(payload.get("displayOptions"))
+        if action == "replace":
+            self._backup_local_state()
+            commands = imported
+        else:
+            commands = self.terminal_page.get_command_configs()
+            seen = {
+                (item.label, item.mode, item.interval_ms, item.content)
+                for item in commands
+            }
+            for item in imported:
+                key = (item.label, item.mode, item.interval_ms, item.content)
+                if key not in seen:
+                    commands.append(item)
+                    seen.add(key)
+        self.terminal_page.set_tx_log_options(options)
+        self.terminal_page.load_command_configs(commands)
+        self._snapshot_current_project(persist=True)
+        QMessageBox.information(self, "导入命令", f"当前项目共有 {len(commands)} 条命令。")
+
+    def _apply_project_bundle(self, payload: object) -> None:
+        if not isinstance(payload, dict) or not isinstance(payload.get("projects"), list):
+            raise ValueError("项目包缺少 projects 数组")
+        imported_projects: list[
+            tuple[ProjectConfig, list[CommandConfig], TxLogOptions]
+        ] = []
+        command_count = 0
+        for project_index, raw in enumerate(payload["projects"]):
+            if not isinstance(raw, dict):
+                continue
+            project = ProjectConfig(
+                name=str(raw.get("name", "")).strip(),
+                match_type=str(raw.get("matchType", raw.get("match_type", MATCH_TYPE_ALL))),
+                match_value=str(raw.get("matchValue", raw.get("match_value", ""))),
+                project_id=str(raw.get("id", "")).strip() or str(uuid4()),
+            ).normalized()
+            project.validate()
+            raw_commands = raw.get("commands", [])
+            commands = [
+                command
+                for index, value in enumerate(raw_commands if isinstance(raw_commands, list) else [])
+                if (command := self._command_from_json(value, index)) is not None
+            ]
+            command_count += len(commands)
+            imported_projects.append(
+                (project, commands, self._options_from_json(raw.get("displayOptions")))
+            )
+        action = self._preview_import(
+            "导入项目包",
+            len(imported_projects),
+            command_count,
+        )
+        if action is None:
+            return
+        if action == "replace":
+            self._backup_local_state()
+            self._projects = [item[0] for item in imported_projects]
+            self._project_commands = {
+                item[0].project_id: (item[1], item[2]) for item in imported_projects
+            }
+        else:
+            by_name = {project.name: project for project in self._projects}
+            for project, commands, options in imported_projects:
+                if project.name not in by_name:
+                    self._projects.append(project)
+                    self._project_commands[project.project_id] = (commands, options)
+                    by_name[project.name] = project
+                    continue
+                local_project = by_name[project.name]
+                local_commands, local_options = self._project_commands.get(
+                    local_project.project_id,
+                    ([], TxLogOptions()),
+                )
+                seen = {
+                    (item.label, item.mode, item.interval_ms, item.content)
+                    for item in local_commands
+                }
+                for item in commands:
+                    key = (item.label, item.mode, item.interval_ms, item.content)
+                    if key not in seen:
+                        local_commands.append(item)
+                        seen.add(key)
+                self._project_commands[local_project.project_id] = (
+                    local_commands,
+                    local_options,
+                )
+        self._current_project = self._projects[0] if self._projects else None
+        if self._current_project:
+            self._load_project_state(self._current_project.name)
+        self.save_project_configs(show_feedback=False)
+        self._refresh_projects_home()
+        QMessageBox.information(
+            self,
+            "导入项目包",
+            f"当前共有 {len(self._projects)} 个项目。",
+        )
+
+    def _choose_cloud_item(self, item_type: str) -> dict[str, object] | None:
+        items = self.cloud.list_items(item_type)
+        if not items:
+            QMessageBox.information(self, "云端资料", "云端暂时没有可导入的资料。")
+            return None
+        labels = [
+            f"{item['name']} · r{item['revision']} · {item.get('commandCount', 0)}条命令"
+            for item in items
+        ]
+        selected, accepted = QInputDialog.getItem(
+            self,
+            "选择云端资料",
+            "请选择：",
+            labels,
+            0,
+            False,
+        )
+        if not accepted:
+            return None
+        return items[labels.index(selected)]
+
+    def _upload_cloud_payload(self, item_type: str, payload: dict[str, object]) -> None:
+        items = self.cloud.list_items(item_type)
+        box = QMessageBox(self)
+        box.setWindowTitle("上传云端")
+        box.setText("请选择上传方式")
+        new_button = box.addButton("新建一份", QMessageBox.ButtonRole.AcceptRole)
+        overwrite_button = box.addButton("覆盖已有", QMessageBox.ButtonRole.ActionRole)
+        overwrite_button.setEnabled(bool(items))
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is new_button:
+            name, accepted = QInputDialog.getText(self, "上传云端", "资料名称：")
+            if not accepted or not name.strip():
+                return
+            self.cloud.create_item(item_type, name.strip(), payload)
+            QMessageBox.information(self, "上传云端", "已创建新的云端资料。")
+            return
+        if box.clickedButton() is overwrite_button:
+            selected = self._choose_cloud_item(item_type)
+            if not selected:
+                return
+            self.cloud.update_item(
+                str(selected["id"]),
+                str(selected["name"]),
+                payload,
+                int(selected["revision"]),
+            )
+            QMessageBox.information(self, "上传云端", "云端资料已覆盖。")
+
+    def import_projects(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入项目包",
+            str(self.app_dir),
+            "WZH BLE项目包 (*.txt *.json);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+            item_type, payload = decode_document(text, "PROJECT_BUNDLE")
+            if item_type != "PROJECT_BUNDLE":
+                raise ValueError("请选择项目包文件")
+            self._apply_project_bundle(payload)
+        except Exception as exc:
+            QMessageBox.critical(self, "导入项目包", str(exc))
 
     def load_project_configs(self) -> list[ProjectConfig]:
         defaults = default_project_configs()
@@ -2272,6 +2800,17 @@ class MainWindow(QMainWindow):
                     continue
                 projects.append(project)
                 seen_names.add(project.name)
+                if isinstance(item, dict):
+                    raw_commands = item.get("commands", [])
+                    commands = [
+                        command
+                        for index, value in enumerate(
+                            raw_commands if isinstance(raw_commands, list) else []
+                        )
+                        if (command := self._command_from_json(value, index)) is not None
+                    ]
+                    options = self._options_from_json(item.get("display_options"))
+                    self._project_commands[project.project_id] = (commands, options)
 
             if projects:
                 return projects
@@ -2286,8 +2825,25 @@ class MainWindow(QMainWindow):
 
     def _write_project_file(self, projects: list[ProjectConfig]) -> None:
         self.projects_dir.mkdir(parents=True, exist_ok=True)
+        self._snapshot_current_project()
+        serialized_projects: list[dict[str, object]] = []
+        for project in projects:
+            commands, options = self._project_commands.get(
+                project.project_id,
+                ([], TxLogOptions()),
+            )
+            serialized_projects.append(
+                {
+                    **project.to_dict(),
+                    "display_options": display_options_to_json(options),
+                    "commands": [
+                        self._command_to_json(command, index)
+                        for index, command in enumerate(commands)
+                    ],
+                }
+            )
         data = {
-            "projects": [project.to_dict() for project in projects],
+            "projects": serialized_projects,
             "settings": {
                 STARTUP_ANIMATION_SETTING_KEY: self._startup_animation_ms,
             },
@@ -2309,7 +2865,49 @@ class MainWindow(QMainWindow):
         return True
 
     def export_projects(self) -> None:
-        self.save_project_configs(show_feedback=True)
+        self._snapshot_current_project()
+        default_path = self.app_dir / "WZH_BLE_PROJECT_BUNDLE_V1.txt"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出项目包",
+            str(default_path),
+            "WZH BLE项目包 (*.txt)",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(
+                encode_document("PROJECT_BUNDLE", self._project_bundle_payload()),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "导出项目包", str(exc))
+            return
+        QMessageBox.information(self, "导出项目包", f"项目包已保存到：\n{path}")
+
+    def cloud_import_projects(self) -> None:
+        if not self._require_cloud_login():
+            return
+        try:
+            selected = self._choose_cloud_item("PROJECT_BUNDLE")
+            if selected:
+                detail = self.cloud.get_item(str(selected["id"]))
+                self._apply_project_bundle(detail.get("payload"))
+        except CloudError as exc:
+            self._update_cloud_status()
+            QMessageBox.critical(self, "云端导入", str(exc))
+
+    def cloud_upload_projects(self) -> None:
+        if not self._require_cloud_login():
+            return
+        try:
+            self._upload_cloud_payload(
+                "PROJECT_BUNDLE",
+                self._project_bundle_payload(),
+            )
+        except CloudError as exc:
+            self._update_cloud_status()
+            QMessageBox.critical(self, "上传云端", str(exc))
 
     def configure_startup_animation(self) -> None:
         code, accepted = QInputDialog.getText(
@@ -2356,7 +2954,9 @@ class MainWindow(QMainWindow):
         dialog = ProjectDialog(self, existing_names={project.name for project in self._projects})
         if dialog.exec() != QDialog.Accepted:
             return
-        self._projects.append(dialog.project_config())
+        project = dialog.project_config()
+        self._projects.append(project)
+        self._project_commands[project.project_id] = ([], TxLogOptions())
         self.save_project_configs(show_feedback=False)
         self._refresh_projects_home()
 
@@ -2372,10 +2972,15 @@ class MainWindow(QMainWindow):
             return
 
         updated = dialog.project_config()
+        previous_state = self._project_commands.get(
+            project.project_id,
+            ([], TxLogOptions()),
+        )
         for index, item in enumerate(self._projects):
             if item.name == name:
                 self._projects[index] = updated
                 break
+        self._project_commands[updated.project_id] = previous_state
         if self._current_project is not None and self._current_project.name == name:
             self._current_project = updated
         self.save_project_configs(show_feedback=False)
@@ -2395,6 +3000,7 @@ class MainWindow(QMainWindow):
             return
 
         self._projects = [item for item in self._projects if item.name != name]
+        self._project_commands.pop(project.project_id, None)
         if self._current_project is not None and self._current_project.name == name:
             self._current_project = self._projects[0] if self._projects else None
         self.save_project_configs(show_feedback=False)
@@ -2798,6 +3404,7 @@ class MainWindow(QMainWindow):
             """
         )
     def show_home(self) -> None:
+        self._snapshot_current_project(persist=True)
         self.stop_scan_updates(clear_devices=False)
         self._refresh_projects_home()
         self.stack.setCurrentWidget(self.home_page)
@@ -2807,7 +3414,10 @@ class MainWindow(QMainWindow):
         if project is None:
             QMessageBox.warning(self, "项目配置", f"未找到项目: {name}")
             return
+        if self._current_project is not None and self._current_project.name != name:
+            self._snapshot_current_project()
         self._current_project = project
+        self._load_project_state(project.name)
         self.stop_scan_updates(clear_devices=True)
         match_summary = project.match_summary()
         self.scan_page.set_project_info(
@@ -3132,7 +3742,35 @@ class MainWindow(QMainWindow):
         has_imported_log_options = False
 
         try:
-            lines = self.commands_path.read_text(encoding="utf-8").splitlines()
+            raw_text = self.commands_path.read_text(encoding="utf-8")
+            if raw_text.lstrip("\ufeff \t\r\n").startswith(COMMAND_LIST_MAGIC):
+                item_type, payload = decode_document(raw_text, "COMMAND_LIST")
+                if item_type != "COMMAND_LIST":
+                    raise ValueError("命令文件类型错误")
+                raw_commands = payload.get("commands", [])
+                configs = [
+                    command
+                    for command_index, value in enumerate(raw_commands)
+                    if (
+                        command := self._command_from_json(
+                            value,
+                            command_index,
+                        )
+                    )
+                    is not None
+                ]
+                self.terminal_page.set_tx_log_options(
+                    self._options_from_json(payload.get("displayOptions"))
+                )
+                self.terminal_page.load_command_configs(configs)
+                if show_feedback:
+                    QMessageBox.information(
+                        self,
+                        "导入命令",
+                        f"已加载 {len(configs)} 条命令。",
+                    )
+                return
+            lines = raw_text.splitlines()
         except Exception as exc:
             QMessageBox.critical(self, "导入命令", f"读取命令文件失败: {exc}")
             return
@@ -3197,6 +3835,7 @@ class MainWindow(QMainWindow):
                     mode=mode,
                     interval_ms=interval_ms,
                     content=content,
+                    label=f"命令 {len(configs) + 1}",
                 )
             )
 
@@ -3216,26 +3855,64 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "导入命令", f"已加载 {len(configs)} 条命令。")
 
     def import_commands(self) -> None:
-        self.load_commands(show_feedback=True, show_missing=True, startup=False)
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入命令列表",
+            str(self.app_dir),
+            "WZH BLE命令列表 (*.txt *.json);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+            item_type, payload = decode_document(text, "COMMAND_LIST")
+            if item_type != "COMMAND_LIST":
+                raise ValueError("请选择命令列表文件")
+            self._apply_command_payload(payload)
+        except Exception as exc:
+            QMessageBox.critical(self, "导入命令", str(exc))
 
     def export_commands(self) -> None:
-        options = self.terminal_page.get_tx_log_options()
-        lines = [
-            (
-                f"{COMMAND_LOG_OPTIONS_HEADER}\t{int(options.show_timestamp)}\t"
-                f"{int(options.show_hex)}\t{int(options.show_utf8)}"
-            ),
-            *(
-                f"{config.mode}\t{config.interval_ms}\t{config.content}"
-                for config in self.terminal_page.get_command_configs()
-            ),
-        ]
+        project_name = self._current_project.name if self._current_project else "commands"
+        default_path = self.app_dir / f"{sanitize_filename(project_name)}_COMMAND_LIST_V1.txt"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出命令列表",
+            str(default_path),
+            "WZH BLE命令列表 (*.txt)",
+        )
+        if not path:
+            return
         try:
-            self.commands_path.write_text("\n".join(lines), encoding="utf-8")
+            Path(path).write_text(
+                encode_document("COMMAND_LIST", self._command_payload()),
+                encoding="utf-8",
+            )
         except Exception as exc:
             QMessageBox.critical(self, "导出命令", f"保存命令文件失败: {exc}")
             return
-        QMessageBox.information(self, "导出命令", f"命令已导出到:\n{self.commands_path}")
+        QMessageBox.information(self, "导出命令", f"命令已导出到:\n{path}")
+
+    def cloud_import_commands(self) -> None:
+        if not self._require_cloud_login():
+            return
+        try:
+            selected = self._choose_cloud_item("COMMAND_LIST")
+            if selected:
+                detail = self.cloud.get_item(str(selected["id"]))
+                self._apply_command_payload(detail.get("payload"))
+        except CloudError as exc:
+            self._update_cloud_status()
+            QMessageBox.critical(self, "云端导入", str(exc))
+
+    def cloud_upload_commands(self) -> None:
+        if not self._require_cloud_login():
+            return
+        try:
+            self._upload_cloud_payload("COMMAND_LIST", self._command_payload())
+        except CloudError as exc:
+            self._update_cloud_status()
+            QMessageBox.critical(self, "上传云端", str(exc))
 
     def _start_rx_log_capture(self) -> None:
         self._close_rx_log_capture()
@@ -3286,6 +3963,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
+        self._snapshot_current_project(persist=True)
         self.startup_page.stop()
         self.stop_scan_updates(clear_devices=False)
         self._close_rx_log_capture()
