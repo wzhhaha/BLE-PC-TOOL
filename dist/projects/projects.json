@@ -12,8 +12,7 @@
       },
       "commands": [
         {
-          "id": "command-1",
-          "label": "命令 1",
+          "id": "command-1-e52b6a84",
           "mode": "ESCAPED_STRING",
           "intervalMs": 1000,
           "content": ""
@@ -32,8 +31,7 @@
       },
       "commands": [
         {
-          "id": "command-1",
-          "label": "命令 1",
+          "id": "command-1-9b050fcd",
           "mode": "ESCAPED_STRING",
           "intervalMs": 1000,
           "content": ""
@@ -50,10 +48,18 @@
         "showHex": true,
         "showUtf8": false
       },
-      "commands": []
+      "commands": [
+        {
+          "id": "command-1-350920a9",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        }
+      ]
     }
   ],
   "settings": {
-    "startup_animation_ms": 500
+    "startup_animation_ms": 500,
+    "always_on_top": false
   }
 }

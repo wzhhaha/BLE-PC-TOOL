@@ -18,7 +18,6 @@ class BleCloudFormatTests(unittest.TestCase):
             "commands": [
                 {
                     "id": "one",
-                    "label": "换行命令",
                     "mode": "ESCAPED_STRING",
                     "intervalMs": 25,
                     "content": r"AT\r\n\xAA",
@@ -58,7 +57,6 @@ class BleCloudFormatTests(unittest.TestCase):
                     "commands": [
                         {
                             "id": "cmd-1",
-                            "label": "查询",
                             "mode": "UTF8",
                             "intervalMs": 100,
                             "content": "APP+GET APN",
@@ -70,7 +68,34 @@ class BleCloudFormatTests(unittest.TestCase):
         text = ble_cloud.encode_document("PROJECT_BUNDLE", payload)
         item_type, decoded = ble_cloud.decode_document(text, "PROJECT_BUNDLE")
         self.assertEqual(item_type, "PROJECT_BUNDLE")
-        self.assertEqual(decoded["projects"][0]["commands"][0]["label"], "查询")
+        self.assertEqual(decoded["projects"][0]["commands"][0]["content"], "APP+GET APN")
+
+    def test_single_project_v2_round_trip(self):
+        payload = {
+            "project": {
+                "id": "project-1",
+                "name": "DE26",
+                "matchType": "name_suffix",
+                "matchValue": "-BLE",
+                "displayOptions": {
+                    "showTimestamp": True,
+                    "showHex": True,
+                    "showUtf8": False,
+                },
+                "commands": [
+                    {
+                        "id": "cmd-1",
+                        "mode": "HEX",
+                        "intervalMs": 0,
+                        "content": "AA 55",
+                    }
+                ],
+            }
+        }
+        text = ble_cloud.encode_document("PROJECT", payload)
+        item_type, decoded = ble_cloud.decode_document(text, "PROJECT")
+        self.assertEqual(item_type, "PROJECT")
+        self.assertEqual(decoded, payload)
 
 
 if __name__ == "__main__":

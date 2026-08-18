@@ -4,6 +4,7 @@ import asyncio
 import codecs
 import concurrent.futures
 import json
+import random
 import re
 import sys
 import threading
@@ -13,8 +14,8 @@ from pathlib import Path
 from typing import Callable, TextIO
 from uuid import uuid4
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QEvent, QObject, QRegularExpression, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QRegularExpressionValidator, QTextCharFormat, QTextCursor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -36,7 +37,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
-    QSpinBox,
     QStackedWidget,
     QTextEdit,
     QVBoxLayout,
@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 from bleak import BleakClient, BleakScanner
 from ble_cloud import (
     COMMAND_LIST_MAGIC,
+    COMMAND_LIST_MAGIC_V1,
     CloudClient,
     CloudError,
     cloud_mode_to_pc,
@@ -57,8 +58,8 @@ from ble_cloud import (
 )
 
 
-APP_VERSION = "V1.1"
-APP_NAME_PREFIX = "BLE上位机-所属宗门南北绿豆宗"
+APP_VERSION = "V1.2"
+APP_NAME_PREFIX = "BLE上位机-下品灵器-南北绿豆"
 APP_DISPLAY_NAME = f"{APP_NAME_PREFIX}-{APP_VERSION}"
 APP_ICON_RESOURCE = Path("assets") / "app_icon.ico"
 STARTUP_VIDEO_SHORT_RESOURCE = Path("assets") / "startup_animation_short.mp4"
@@ -66,7 +67,13 @@ STARTUP_VIDEO_FULL_RESOURCE = Path("assets") / "startup_animation_full.mp4"
 STARTUP_ANIMATION_DEFAULT_MS = 5000
 STARTUP_ANIMATION_SHORT_MS = 500
 STARTUP_ANIMATION_FULL_MS = 5000
+# 启动动画每次启动都会重新随机。hajimi 模式使用更短的范围。
+STARTUP_ANIMATION_MIN_MS = 100
+STARTUP_ANIMATION_FAST_MAX_MS = 1000
+STARTUP_ANIMATION_NORMAL_MAX_MS = 5000
 STARTUP_ANIMATION_SETTING_KEY = "startup_animation_ms"
+STARTUP_ANIMATION_FAST_SETTING_KEY = "startup_animation_fast"
+AUTO_SCROLL_LOG_SETTING_KEY = "auto_scroll_logs"
 
 SEND_MODES = ("HEX", "UTF-8", "字符串")
 MAX_VISIBLE_LOG_BYTES = 10 * 1024 * 1024
@@ -82,11 +89,15 @@ PROJECTS_FILE_NAME = "projects.json"
 MATCH_TYPE_ALL = "all"
 MATCH_TYPE_NAME_PREFIX = "name_prefix"
 MATCH_TYPE_NAME_CONTAINS = "name_contains"
+MATCH_TYPE_NAME_SUFFIX = "name_suffix"
+MATCH_TYPE_NAME_EXACT = "name_exact"
 MATCH_TYPE_MAC_CONTAINS = "mac_contains"
 MATCH_TYPE_LABELS = {
     MATCH_TYPE_ALL: "扫描所有 BLE 设备",
     MATCH_TYPE_NAME_PREFIX: "名称前缀匹配",
     MATCH_TYPE_NAME_CONTAINS: "名称包含匹配",
+    MATCH_TYPE_NAME_SUFFIX: "名称后缀匹配",
+    MATCH_TYPE_NAME_EXACT: "名称全匹配",
     MATCH_TYPE_MAC_CONTAINS: "MAC 地址包含匹配",
 }
 
@@ -164,6 +175,10 @@ class ProjectConfig:
             return f"名称以“{self.match_value}”开头"
         if self.match_type == MATCH_TYPE_NAME_CONTAINS:
             return f"名称包含“{self.match_value}”"
+        if self.match_type == MATCH_TYPE_NAME_SUFFIX:
+            return f"名称以“{self.match_value}”结尾"
+        if self.match_type == MATCH_TYPE_NAME_EXACT:
+            return f"名称等于“{self.match_value}”"
         if self.match_type == MATCH_TYPE_MAC_CONTAINS:
             return f"MAC 地址包含“{self.match_value}”"
         return "所有 BLE 设备"
@@ -176,6 +191,10 @@ class ProjectConfig:
             return device_name.casefold().startswith(value.casefold())
         if self.match_type == MATCH_TYPE_NAME_CONTAINS:
             return value.casefold() in device_name.casefold()
+        if self.match_type == MATCH_TYPE_NAME_SUFFIX:
+            return device_name.casefold().endswith(value.casefold())
+        if self.match_type == MATCH_TYPE_NAME_EXACT:
+            return device_name.casefold() == value.casefold()
         if self.match_type == MATCH_TYPE_MAC_CONTAINS:
             address_text = address.upper().replace("-", ":")
             value_text = value.upper().replace("-", ":")
@@ -205,7 +224,6 @@ class CommandConfig:
     mode: str
     interval_ms: int
     content: str
-    label: str = ""
 
 
 def get_app_directory() -> Path:
@@ -259,13 +277,51 @@ def normalize_startup_animation_ms(value: object) -> int:
         duration_ms = int(value)
     except (TypeError, ValueError):
         return STARTUP_ANIMATION_DEFAULT_MS
-    if duration_ms in (STARTUP_ANIMATION_SHORT_MS, STARTUP_ANIMATION_FULL_MS):
-        return duration_ms
-    return STARTUP_ANIMATION_DEFAULT_MS
+    return max(
+        STARTUP_ANIMATION_MIN_MS,
+        min(duration_ms, STARTUP_ANIMATION_NORMAL_MAX_MS),
+    )
+
+
+def random_startup_animation_ms(fast_mode: bool) -> int:
+    maximum = (
+        STARTUP_ANIMATION_FAST_MAX_MS
+        if fast_mode
+        else STARTUP_ANIMATION_NORMAL_MAX_MS
+    )
+    return random.randint(STARTUP_ANIMATION_MIN_MS, maximum)
 
 
 def current_time_text() -> str:
     return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def format_utf8_for_log(data: bytes) -> str:
+    """Decode UTF-8 without putting clipboard-breaking control chars in Qt.
+
+    BLE payloads are arbitrary bytes, not guaranteed text.  In particular a
+    decoded NUL (``0x00``) makes Windows clipboard consumers treat the copied
+    log as terminated.  Keep printable UTF-8 characters readable, but render
+    every control character and invalid UTF-8 byte as visible escape text so
+    selection, copy-all and saved logs remain complete and lossless.
+    """
+    decoded = data.decode("utf-8", errors="backslashreplace")
+    safe_parts: list[str] = []
+    for character in decoded:
+        code_point = ord(character)
+        if character == "\r":
+            safe_parts.append("\\r")
+        elif character == "\n":
+            safe_parts.append("\\n")
+        elif character == "\t":
+            safe_parts.append("\\t")
+        elif code_point < 0x20 or code_point == 0x7F:
+            safe_parts.append(f"\\x{code_point:02X}")
+        elif 0x80 <= code_point <= 0x9F:
+            safe_parts.append(f"\\u{code_point:04X}")
+        else:
+            safe_parts.append(character)
+    return "".join(safe_parts)
 
 
 def format_bytes(
@@ -277,9 +333,7 @@ def format_bytes(
     if show_hex:
         parts.append(f"HEX: {data.hex(' ').upper()}")
     if show_utf8:
-        utf8_text = data.decode("utf-8", errors="replace")
-        safe_utf8 = utf8_text.replace("\r", "\\r").replace("\n", "\\n")
-        parts.append(f"UTF8: {safe_utf8}")
+        parts.append(f"UTF8: {format_utf8_for_log(data)}")
     return LOG_SECTION_SEPARATOR.join(parts)
 
 
@@ -293,6 +347,11 @@ def format_rx_log(data: bytes, timestamp: str, options: TxLogOptions) -> str:
     prefix = f"[{timestamp}] " if options.show_timestamp else ""
     payload_text = format_bytes(data, options.show_hex, options.show_utf8)
     return f"{prefix}RX  {payload_text}".rstrip()
+
+
+def format_lossless_rx_log(data: bytes, timestamp: str) -> str:
+    """日志落盘始终保存完整HEX；UTF-8只是附加可读视图。"""
+    return f"[{timestamp}] RX  {format_bytes(data, True, True)}"
 
 
 def parse_payload(mode: str, raw_text: str) -> bytes:
@@ -313,6 +372,13 @@ def parse_payload(mode: str, raw_text: str) -> bytes:
     except Exception as exc:
         raise ValueError(r"字符串模式格式错误，可使用 \r \n \t \xAA 这类转义。") from exc
     return decoded.encode("utf-8")
+
+
+def command_identity(command: CommandConfig) -> tuple[str, str]:
+    content = command.content
+    if command.mode == "HEX":
+        content = re.sub(r"\s+", "", content).upper()
+    return command.mode, content
 
 
 class ButtonFeedbackFilter(QObject):
@@ -364,6 +430,7 @@ class BleController(QObject):
     pairing_changed = Signal(str, bool, str)
     pairing_prompt = Signal(object)
     log_message = Signal(str, str)
+    raw_log = Signal(str, object, str)
     error_occurred = Signal(str)
     status_changed = Signal(str)
 
@@ -388,6 +455,7 @@ class BleController(QObject):
         self._pairing_addresses: set[str] = set()
         self._pairing_prompt_errors: dict[str, str] = {}
         self._log_options = TxLogOptions()
+        self._write_lock: asyncio.Lock | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -402,6 +470,7 @@ class BleController(QObject):
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
+        self._write_lock = asyncio.Lock()
         self._loop.run_forever()
 
     def scan(self, project: ProjectConfig | None = None) -> None:
@@ -465,7 +534,7 @@ class BleController(QObject):
     async def _scan(self, project: ProjectConfig | None) -> None:
         self._scan_cycle_active = True
         try:
-            discovered = await BleakScanner.discover(timeout=1.0, return_adv=True)
+            discovered = await BleakScanner.discover(timeout=2.5, return_adv=True)
             for address, payload in discovered.items():
                 device, advertisement = payload
                 raw_name = (device.name or getattr(advertisement, "local_name", "") or "").strip()
@@ -905,14 +974,22 @@ class BleController(QObject):
 
         response = "write" in set(write_char.properties)
         try:
-            self.log_message.emit(format_tx_log(payload, self._now(), log_options), "tx")
-            await client.write_gatt_char(write_char, payload, response=response)
+            lock = self._write_lock
+            if lock is None:
+                lock = asyncio.Lock()
+                self._write_lock = lock
+            async with lock:
+                self.log_message.emit(format_tx_log(payload, self._now(), log_options), "tx")
+                await client.write_gatt_char(write_char, payload, response=response)
         except Exception as exc:
             self.error_occurred.emit(f"发送失败: {exc}")
 
     def _handle_notification(self, _sender, data: bytearray) -> None:
-        message = format_rx_log(bytes(data), self._now(), self._log_options)
+        raw = bytes(data)
+        timestamp = self._now()
+        message = format_rx_log(raw, timestamp, self._log_options)
         self.log_message.emit(message, "rx")
+        self.raw_log.emit(timestamp, raw, "rx")
 
     def _resolve_record(self, address: str) -> DeviceRecord | None:
         if address in self._devices:
@@ -1082,7 +1159,12 @@ class StartupVideoPage(QWidget):
         self.stop()
         self._finished = False
         self._duration_ms = normalize_startup_animation_ms(duration_ms)
-        video_path = self._video_paths[self._duration_ms]
+        video_key = (
+            STARTUP_ANIMATION_SHORT_MS
+            if self._duration_ms <= STARTUP_ANIMATION_SHORT_MS
+            else STARTUP_ANIMATION_FULL_MS
+        )
+        video_path = self._video_paths[video_key]
         if not video_path.is_file():
             QTimer.singleShot(0, self._finish)
             return
@@ -1232,6 +1314,7 @@ class HomePage(QWidget):
         on_export_projects: Callable[[], None],
         on_cloud_import_projects: Callable[[], None],
         on_cloud_upload_projects: Callable[[], None],
+        on_toggle_topmost: Callable[[bool], None],
         on_hachi: Callable[[], None],
         on_edit_project: Callable[[str], None],
         on_delete_project: Callable[[str], None],
@@ -1248,6 +1331,21 @@ class HomePage(QWidget):
 
         title = QLabel(APP_DISPLAY_NAME)
         title.setObjectName("titleLabel")
+        self.topmost_button = QPushButton("窗口置顶")
+        self.topmost_button.setObjectName("secondaryButton")
+        self.topmost_button.setCheckable(True)
+        self.topmost_button.toggled.connect(on_toggle_topmost)
+
+        self.title_layout = QHBoxLayout()
+        self.title_layout.setSpacing(10)
+        icon_label = QLabel()
+        icon_label.setObjectName("appIconLabel")
+        icon_label.setPixmap(get_application_icon().pixmap(28, 28))
+        self.title_layout.addWidget(icon_label)
+        self.title_layout.addWidget(title)
+        self.title_layout.addWidget(self.topmost_button)
+        self.title_layout.addStretch()
+
         subtitle = QLabel("选择项目后进入设备扫描与连接流程，可按名称或 MAC 规则筛选设备。")
         subtitle.setObjectName("subTitleLabel")
 
@@ -1270,11 +1368,11 @@ class HomePage(QWidget):
         self.add_button.setObjectName("accentButton")
         self.add_button.clicked.connect(on_add_project)
 
-        self.import_button = QPushButton("本地导入项目包")
+        self.import_button = QPushButton("本地导入项目")
         self.import_button.setObjectName("secondaryButton")
         self.import_button.clicked.connect(on_import_projects)
 
-        self.export_button = QPushButton("本地导出项目包")
+        self.export_button = QPushButton("本地导出项目")
         self.export_button.setObjectName("secondaryButton")
         self.export_button.clicked.connect(on_export_projects)
 
@@ -1282,11 +1380,11 @@ class HomePage(QWidget):
         self.hachi_button.setObjectName("secondaryButton")
         self.hachi_button.clicked.connect(on_hachi)
 
-        self.cloud_import_button = QPushButton("云端导入项目包")
+        self.cloud_import_button = QPushButton("云端导入项目")
         self.cloud_import_button.setObjectName("secondaryButton")
         self.cloud_import_button.clicked.connect(on_cloud_import_projects)
 
-        self.cloud_upload_button = QPushButton("上传项目包")
+        self.cloud_upload_button = QPushButton("上传云端项目")
         self.cloud_upload_button.setObjectName("accentButton")
         self.cloud_upload_button.clicked.connect(on_cloud_upload_projects)
 
@@ -1306,7 +1404,7 @@ class HomePage(QWidget):
         self.account_status = QLabel("离线模式")
         self.account_status.setObjectName("hintLabel")
 
-        layout.addWidget(title)
+        layout.addLayout(self.title_layout)
         layout.addWidget(subtitle)
         layout.addSpacing(14)
         layout.addWidget(card)
@@ -1320,6 +1418,12 @@ class HomePage(QWidget):
             self.account_status.setText(f"云端：已登录 {username}")
         else:
             self.account_status.setText("云端：离线模式（本地BLE功能不受影响）")
+
+    def set_topmost(self, enabled: bool) -> None:
+        self.topmost_button.blockSignals(True)
+        self.topmost_button.setChecked(enabled)
+        self.topmost_button.setText("取消置顶" if enabled else "窗口置顶")
+        self.topmost_button.blockSignals(False)
 
     def set_projects(self, projects: list[ProjectConfig]) -> None:
         while self.projects_layout.count():
@@ -1514,6 +1618,23 @@ class ScanPage(QWidget):
         self.status_label.setObjectName("subTitleLabel")
         self.status_label.setWordWrap(True)
 
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.search_mode = QComboBox()
+        self.search_mode.addItem("MAC包含", MATCH_TYPE_MAC_CONTAINS)
+        self.search_mode.addItem("名称前缀", MATCH_TYPE_NAME_PREFIX)
+        self.search_mode.addItem("名称包含", MATCH_TYPE_NAME_CONTAINS)
+        self.search_mode.addItem("名称后缀", MATCH_TYPE_NAME_SUFFIX)
+        self.search_mode.addItem("名称全匹配", MATCH_TYPE_NAME_EXACT)
+        self.search_mode.setFixedWidth(105)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("筛选当前扫描结果")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(lambda _value: self._render_devices())
+        self.search_mode.currentIndexChanged.connect(lambda _index: self._render_devices())
+        filter_row.addWidget(self.search_mode)
+        filter_row.addWidget(self.search_input, 1)
+
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setObjectName("deviceScroll")
@@ -1526,6 +1647,7 @@ class ScanPage(QWidget):
 
         layout.addLayout(top_bar)
         layout.addWidget(self.status_label)
+        layout.addLayout(filter_row)
         layout.addWidget(self.scroll_area, 1)
 
         self.show_devices([])
@@ -1601,13 +1723,32 @@ class ScanPage(QWidget):
                 widget.deleteLater()
 
     def show_devices(self, devices: list[DeviceRecord]) -> None:
-        self._devices = list(devices)
+        def rssi_value(device: DeviceRecord) -> int:
+            try:
+                return int(device.rssi)
+            except (TypeError, ValueError):
+                return -999
+
+        self._devices = sorted(devices, key=rssi_value, reverse=True)
         self._render_devices()
+
+    def _filtered_devices(self) -> list[DeviceRecord]:
+        value = self.search_input.text().strip()
+        if not value:
+            return self._devices
+        mode = str(self.search_mode.currentData())
+        matcher = ProjectConfig("临时筛选", mode, value)
+        return [
+            device
+            for device in self._devices
+            if matcher.matches(device.name, device.address)
+        ]
 
     def _render_devices(self) -> None:
         self._clear_device_rows()
 
-        if not self._devices:
+        devices = self._filtered_devices()
+        if not devices:
             empty = QLabel(self._empty_text)
             empty.setObjectName("hintLabel")
             empty.setAlignment(Qt.AlignCenter)
@@ -1615,7 +1756,7 @@ class ScanPage(QWidget):
             self.device_layout.addStretch()
             return
 
-        for device in self._devices:
+        for device in devices:
             row = QFrame()
             row.setObjectName("rowCard")
 
@@ -1698,7 +1839,35 @@ class ScanPage(QWidget):
         self.device_layout.addStretch()
 
 
+class IntervalLineEdit(QLineEdit):
+    """Compact non-negative millisecond editor without a business maximum."""
+
+    def __init__(self, value: int = 1000) -> None:
+        super().__init__()
+        self.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d*"), self))
+        self.setValue(value)
+        self.setToolTip("0 表示关闭定时；非0值最小为10 ms。鼠标滚轮每次调整10 ms。")
+
+    def value(self) -> int:
+        text = self.text().strip()
+        return int(text) if text else 0
+
+    def setValue(self, value: int) -> None:
+        normalized = 0 if value <= 0 else max(10, int(value))
+        self.setText(str(normalized))
+
+    def wheelEvent(self, event) -> None:
+        current = self.value()
+        if event.angleDelta().y() > 0:
+            self.setValue(10 if current == 0 else current + 10)
+        else:
+            self.setValue(0 if current <= 10 else max(10, current - 10))
+        event.accept()
+
+
 class CommandRow(QFrame):
+    QT_TIMER_MAX_MS = 2_000_000_000
+
     def __init__(
         self,
         dispatch_payload: Callable[[bytes, bool], bool],
@@ -1712,7 +1881,11 @@ class CommandRow(QFrame):
         self.setObjectName("commandRow")
 
         self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._handle_timer_timeout)
+        self._timer_interval_ms = 0
+        self._timer_remaining_ms = 0
+        self._timer_chunk_ms = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -1724,15 +1897,10 @@ class CommandRow(QFrame):
         self.mode_box = QComboBox()
         self.mode_box.addItems(SEND_MODES)
         self.mode_box.setProperty("compact", True)
-        self.mode_box.setFixedWidth(84)
+        self.mode_box.setProperty("modeSelector", True)
+        self.mode_box.setFixedWidth(54)
         self.mode_box.setFixedHeight(28)
         self.mode_box.setCurrentText("字符串")
-
-        self.label_input = QLineEdit()
-        self.label_input.setPlaceholderText("命令名称")
-        self.label_input.setProperty("compact", True)
-        self.label_input.setFixedWidth(100)
-        self.label_input.setFixedHeight(28)
 
         self.content_input = QLineEdit()
         self.content_input.setObjectName("commandInput")
@@ -1740,25 +1908,22 @@ class CommandRow(QFrame):
         self.content_input.setProperty("compact", True)
         self.content_input.setFixedHeight(28)
 
-        self.interval_spin = QSpinBox()
-        self.interval_spin.setRange(1, 86_400_000)
-        self.interval_spin.setValue(1000)
-        self.interval_spin.setSuffix(" ms")
-        self.interval_spin.setSingleStep(100)
+        self.interval_spin = IntervalLineEdit(1000)
         self.interval_spin.setProperty("compact", True)
         self.interval_spin.setFixedWidth(88)
         self.interval_spin.setFixedHeight(28)
+        self.interval_spin.editingFinished.connect(self._normalize_interval)
 
-        self.send_button = QPushButton("发送")
+        self.send_button = QPushButton("哈气")
         self.send_button.setObjectName("accentButton")
         self.send_button.setProperty("compact", True)
         self.send_button.setFixedSize(50, 28)
         self.send_button.clicked.connect(self._handle_send)
 
-        self.timer_button = QPushButton("定时发送")
+        self.timer_button = QPushButton("定时")
         self.timer_button.setObjectName("secondaryButton")
         self.timer_button.setProperty("compact", True)
-        self.timer_button.setFixedSize(76, 28)
+        self.timer_button.setFixedSize(58, 28)
         self.timer_button.clicked.connect(self._toggle_timer)
 
         self.delete_button = QPushButton("删除")
@@ -1768,7 +1933,6 @@ class CommandRow(QFrame):
         self.delete_button.clicked.connect(lambda: self._on_remove(self))
 
         command_line.addWidget(self.mode_box)
-        command_line.addWidget(self.label_input)
         command_line.addWidget(self.content_input, 1)
         command_line.addWidget(self.interval_spin)
         command_line.addWidget(self.send_button)
@@ -1784,16 +1948,15 @@ class CommandRow(QFrame):
     def load_config(self, config: CommandConfig) -> None:
         if config.mode in SEND_MODES:
             self.mode_box.setCurrentText(config.mode)
-        self.interval_spin.setValue(max(1, config.interval_ms))
+        interval = config.interval_ms
+        self.interval_spin.setValue(0 if interval <= 0 else max(10, interval))
         self.content_input.setText(config.content)
-        self.label_input.setText(config.label)
 
     def to_config(self) -> CommandConfig:
         return CommandConfig(
             mode=self.mode_box.currentText(),
-            interval_ms=self.interval_spin.value(),
+            interval_ms=self._validated_interval(),
             content=self.content_input.text(),
-            label=self.label_input.text().strip(),
         )
 
     def set_connected(self, connected: bool) -> None:
@@ -1806,8 +1969,11 @@ class CommandRow(QFrame):
     def stop_timer(self) -> None:
         if self.timer.isActive():
             self.timer.stop()
-        self.timer_button.setText("定时发送")
-        self.timer_button.setFixedWidth(76)
+        self.timer_button.setText("定时")
+        self.timer_button.setFixedWidth(58)
+        self._timer_interval_ms = 0
+        self._timer_remaining_ms = 0
+        self._timer_chunk_ms = 0
         self._set_timer_button_active(False)
 
     def _toggle_timer(self) -> None:
@@ -1822,10 +1988,29 @@ class CommandRow(QFrame):
         if payload is None:
             return
 
-        self.timer.start(self.interval_spin.value())
+        interval = self._validated_interval()
+        if interval == 0:
+            QMessageBox.information(self, "定时发送", "间隔为0时不启动定时发送。")
+            return
+        self.interval_spin.setValue(interval)
+        self._timer_interval_ms = interval
+        self._schedule_timer(interval)
         self.timer_button.setText("停止定时")
-        self.timer_button.setFixedWidth(76)
+        self.timer_button.setFixedWidth(68)
         self._set_timer_button_active(True)
+
+    def _validated_interval(self) -> int:
+        value = self.interval_spin.value()
+        return 0 if value <= 0 else max(10, value)
+
+    def _normalize_interval(self) -> None:
+        self.interval_spin.setValue(self._validated_interval())
+
+    def _schedule_timer(self, remaining_ms: int) -> None:
+        self._timer_remaining_ms = max(0, remaining_ms)
+        self._timer_chunk_ms = min(self._timer_remaining_ms, self.QT_TIMER_MAX_MS)
+        if self._timer_chunk_ms > 0:
+            self.timer.start(self._timer_chunk_ms)
 
     def _set_timer_button_active(self, active: bool) -> None:
         self.timer_button.setProperty("timerActive", active)
@@ -1840,9 +2025,15 @@ class CommandRow(QFrame):
         self._dispatch_payload(payload, False)
 
     def _handle_timer_timeout(self) -> None:
+        if self._timer_interval_ms > 0 and self._timer_remaining_ms > self._timer_chunk_ms:
+            self._schedule_timer(self._timer_remaining_ms - self._timer_chunk_ms)
+            return
         payload = self._build_payload(show_error=False)
         if payload is None or not self._dispatch_payload(payload, True):
             self.stop_timer()
+            return
+        if self._timer_interval_ms > 0:
+            self._schedule_timer(self._timer_interval_ms)
 
     def _build_payload(self, show_error: bool) -> bytes | None:
         try:
@@ -1977,13 +2168,16 @@ class TerminalPage(QWidget):
         self.show_timestamp_checkbox = QCheckBox("时间")
         self.show_hex_checkbox = QCheckBox("HEX")
         self.show_utf8_checkbox = QCheckBox("UTF-8")
+        self.auto_scroll_checkbox = QCheckBox("滚动")
         for checkbox in (
             self.show_timestamp_checkbox,
             self.show_hex_checkbox,
             self.show_utf8_checkbox,
+            self.auto_scroll_checkbox,
         ):
             checkbox.setObjectName("globalLogOptionCheckBox")
             checkbox.setChecked(True)
+        self.auto_scroll_checkbox.toggled.connect(self._on_auto_scroll_toggled)
 
         mode_row.addWidget(mode_label)
         mode_row.addWidget(self.mode_box)
@@ -1991,13 +2185,14 @@ class TerminalPage(QWidget):
         mode_row.addWidget(self.show_timestamp_checkbox)
         mode_row.addWidget(self.show_hex_checkbox)
         mode_row.addWidget(self.show_utf8_checkbox)
+        mode_row.addWidget(self.auto_scroll_checkbox)
         mode_row.addStretch()
 
         self.input_box = QTextEdit()
         self.input_box.setObjectName("inputBox")
         self.input_box.setFixedHeight(72)
 
-        self.manual_send_button = QPushButton("发送")
+        self.manual_send_button = QPushButton("哈气")
         self.manual_send_button.setObjectName("accentButton")
         self.manual_send_button.clicked.connect(on_manual_send)
 
@@ -2149,7 +2344,8 @@ class TerminalPage(QWidget):
             self._render_log_entries()
         else:
             self._append_log_entry(entry)
-        self._scroll_log_to_bottom()
+        if self.auto_scroll_checkbox.isChecked():
+            self._scroll_log_to_bottom()
 
     def clear_logs(self) -> None:
         self._log_entries.clear()
@@ -2160,10 +2356,15 @@ class TerminalPage(QWidget):
         self.log_output.clear()
         for entry in self._log_entries:
             self._append_log_entry(entry)
-        self._scroll_log_to_bottom()
+
+    def _on_auto_scroll_toggled(self, enabled: bool) -> None:
+        if enabled:
+            self._scroll_log_to_bottom()
 
     def _append_log_entry(self, entry: LogEntry) -> None:
-        cursor = self.log_output.textCursor()
+        # Use a document-only cursor so incoming BLE data does not move the
+        # user's visible caret, clear their selection, or force the view down.
+        cursor = QTextCursor(self.log_output.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
         if self.log_output.document().characterCount() > 1:
             cursor.insertBlock()
@@ -2198,7 +2399,6 @@ class TerminalPage(QWidget):
             self._insert_log_text(cursor, entry.message[start:end], color, bold)
             position = end
         self._insert_log_text(cursor, entry.message[position:], LOG_TEXT_COLOR)
-        self.log_output.setTextCursor(cursor)
 
     @staticmethod
     def _insert_log_text(
@@ -2312,7 +2512,10 @@ class MainWindow(QMainWindow):
         ] = {}
         self._current_project: ProjectConfig | None = None
         self._scan_running = False
+        self._startup_animation_fast = False
         self._startup_animation_ms = STARTUP_ANIMATION_DEFAULT_MS
+        self._always_on_top = False
+        self._auto_scroll_logs = True
         self._startup_animation_started = False
         self._clear_logs_on_next_connect = True
         self._stay_on_scan_after_connect_address: str | None = None
@@ -2328,9 +2531,12 @@ class MainWindow(QMainWindow):
         self.projects_path = self.projects_dir / PROJECTS_FILE_NAME
         self.logs_dir = self.app_dir / "LOG"
         self._projects = self.load_project_configs()
+        self._startup_animation_ms = random_startup_animation_ms(
+            self._startup_animation_fast
+        )
         self._current_project = self._projects[0] if self._projects else None
         self.scan_timer = QTimer(self)
-        self.scan_timer.setInterval(1000)
+        self.scan_timer.setInterval(3000)
         self.scan_timer.timeout.connect(self._scan_tick)
 
         self.controller = BleController()
@@ -2340,6 +2546,7 @@ class MainWindow(QMainWindow):
         self.controller.pairing_changed.connect(self.on_pairing_changed)
         self.controller.pairing_prompt.connect(self.on_pairing_prompt)
         self.controller.log_message.connect(self.on_ble_log)
+        self.controller.raw_log.connect(self.on_ble_raw_log)
         self.controller.error_occurred.connect(self.on_ble_error)
         self.controller.status_changed.connect(self.on_ble_status)
 
@@ -2359,6 +2566,7 @@ class MainWindow(QMainWindow):
             self.export_projects,
             self.cloud_import_projects,
             self.cloud_upload_projects,
+            self.toggle_always_on_top,
             self.configure_startup_animation,
             self.edit_project,
             self.delete_project,
@@ -2388,6 +2596,10 @@ class MainWindow(QMainWindow):
             self.cloud_import_commands,
             self.cloud_upload_commands,
         )
+        self.terminal_page.auto_scroll_checkbox.setChecked(self._auto_scroll_logs)
+        self.terminal_page.auto_scroll_checkbox.toggled.connect(
+            self.on_auto_scroll_logs_changed
+        )
         for checkbox in (
             self.terminal_page.show_timestamp_checkbox,
             self.terminal_page.show_hex_checkbox,
@@ -2404,6 +2616,9 @@ class MainWindow(QMainWindow):
         self.home_page.set_projects(self._projects)
         self._update_cloud_status()
         self._load_initial_project_commands()
+        self.home_page.set_topmost(self._always_on_top)
+        if self._always_on_top:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.show_home()
         self.stack.setCurrentWidget(self.startup_page)
         if self.cloud.is_logged_in:
@@ -2455,8 +2670,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _command_to_json(command: CommandConfig, index: int) -> dict[str, object]:
         return {
-            "id": f"command-{index + 1}",
-            "label": command.label or f"命令 {index + 1}",
+            "id": f"command-{index + 1}-{uuid4().hex[:8]}",
             "mode": pc_mode_to_cloud(command.mode),
             "intervalMs": command.interval_ms,
             "content": command.content,
@@ -2467,15 +2681,16 @@ class MainWindow(QMainWindow):
         if not isinstance(value, dict):
             return None
         try:
-            interval_ms = max(1, int(value.get("intervalMs", value.get("interval_ms", 1000))))
+            interval_ms = int(value.get("intervalMs", value.get("interval_ms", 1000)))
         except (TypeError, ValueError):
             return None
+        if interval_ms < 0 or 0 < interval_ms < 10:
+            interval_ms = 10
         mode = cloud_mode_to_pc(str(value.get("mode", "HEX")))
         return CommandConfig(
             mode=mode,
             interval_ms=interval_ms,
             content=str(value.get("content", "")),
-            label=str(value.get("label", "")).strip() or f"命令 {index + 1}",
         )
 
     @staticmethod
@@ -2503,7 +2718,7 @@ class MainWindow(QMainWindow):
         self.terminal_page.set_tx_log_options(options)
         self.terminal_page.load_command_configs(
             [
-                CommandConfig(item.mode, item.interval_ms, item.content, item.label)
+                CommandConfig(item.mode, item.interval_ms, item.content)
                 for item in commands
             ]
         )
@@ -2560,6 +2775,83 @@ class MainWindow(QMainWindow):
             )
         return {"projects": projects}
 
+    def _project_payload(self, project: ProjectConfig) -> dict[str, object]:
+        self._snapshot_current_project()
+        commands, options = self._project_commands.get(
+            project.project_id,
+            ([], TxLogOptions()),
+        )
+        return {
+            "project": {
+                "id": project.project_id,
+                "name": project.name,
+                "matchType": project.match_type,
+                "matchValue": project.match_value,
+                "displayOptions": display_options_to_json(options),
+                "commands": [
+                    self._command_to_json(command, index)
+                    for index, command in enumerate(commands)
+                ],
+            }
+        }
+
+    def _parse_project_payload(
+        self,
+        payload: object,
+    ) -> tuple[ProjectConfig, list[CommandConfig], TxLogOptions]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("project"), dict):
+            raise ValueError("云端项目内容无效")
+        raw = payload["project"]
+        project = ProjectConfig(
+            name=str(raw.get("name", "")).strip(),
+            match_type=str(raw.get("matchType", MATCH_TYPE_ALL)),
+            match_value=str(raw.get("matchValue", "")),
+            project_id=str(raw.get("id", "")).strip() or str(uuid4()),
+        ).normalized()
+        project.validate()
+        values = raw.get("commands", [])
+        commands = [
+            command
+            for index, value in enumerate(values if isinstance(values, list) else [])
+            if (command := self._command_from_json(value, index)) is not None
+        ]
+        return project, commands, self._options_from_json(raw.get("displayOptions"))
+
+    @staticmethod
+    def _merge_commands(
+        target: list[CommandConfig],
+        incoming: list[CommandConfig],
+    ) -> list[CommandConfig]:
+        merged = [CommandConfig(item.mode, item.interval_ms, item.content) for item in target]
+        seen = {command_identity(item) for item in merged}
+        for item in incoming:
+            key = command_identity(item)
+            if key not in seen:
+                merged.append(CommandConfig(item.mode, item.interval_ms, item.content))
+                seen.add(key)
+        return merged
+
+    def _choose_local_project(self, title: str) -> ProjectConfig | None:
+        if not self._projects:
+            QMessageBox.information(self, title, "当前没有本地项目。")
+            return None
+        names = [project.name for project in self._projects]
+        selected, accepted = QInputDialog.getItem(self, title, "选择本地项目：", names, 0, False)
+        return self._find_project(selected) if accepted else None
+
+    def _unique_project_name(self, preferred: str, ignored_id: str = "") -> str:
+        existing = {
+            project.name.casefold()
+            for project in self._projects
+            if project.project_id != ignored_id
+        }
+        if preferred.casefold() not in existing:
+            return preferred
+        number = 2
+        while f"{preferred} ({number})".casefold() in existing:
+            number += 1
+        return f"{preferred} ({number})"
+
     def _preview_import(self, title: str, project_count: int, command_count: int) -> str | None:
         box = QMessageBox(self)
         box.setWindowTitle(title)
@@ -2602,22 +2894,14 @@ class MainWindow(QMainWindow):
         action = self._preview_import("导入命令列表", 1, len(imported))
         if action is None:
             return
-        options = self._options_from_json(payload.get("displayOptions"))
         if action == "replace":
             self._backup_local_state()
             commands = imported
         else:
-            commands = self.terminal_page.get_command_configs()
-            seen = {
-                (item.label, item.mode, item.interval_ms, item.content)
-                for item in commands
-            }
-            for item in imported:
-                key = (item.label, item.mode, item.interval_ms, item.content)
-                if key not in seen:
-                    commands.append(item)
-                    seen.add(key)
-        self.terminal_page.set_tx_log_options(options)
+            commands = self._merge_commands(
+                self.terminal_page.get_command_configs(),
+                imported,
+            )
         self.terminal_page.load_command_configs(commands)
         self._snapshot_current_project(persist=True)
         QMessageBox.information(self, "导入命令", f"当前项目共有 {len(commands)} 条命令。")
@@ -2676,11 +2960,11 @@ class MainWindow(QMainWindow):
                     ([], TxLogOptions()),
                 )
                 seen = {
-                    (item.label, item.mode, item.interval_ms, item.content)
+                    command_identity(item)
                     for item in local_commands
                 }
                 for item in commands:
-                    key = (item.label, item.mode, item.interval_ms, item.content)
+                    key = command_identity(item)
                     if key not in seen:
                         local_commands.append(item)
                         seen.add(key)
@@ -2697,6 +2981,67 @@ class MainWindow(QMainWindow):
             self,
             "导入项目包",
             f"当前共有 {len(self._projects)} 个项目。",
+        )
+
+    def _apply_single_project(
+        self,
+        imported_project: ProjectConfig,
+        commands: list[CommandConfig],
+        options: TxLogOptions,
+        title: str,
+    ) -> None:
+        actions = ["新增为本地项目", "合并命令到已有项目", "替换已有项目"]
+        action, accepted = QInputDialog.getItem(
+            self,
+            title,
+            "导入方式：",
+            actions,
+            0,
+            False,
+        )
+        if not accepted:
+            return
+
+        target: ProjectConfig | None = None
+        if action != actions[0]:
+            target = self._choose_local_project(title)
+            if target is None:
+                return
+
+        self._backup_local_state()
+        if action == actions[0]:
+            imported_project.project_id = str(uuid4())
+            imported_project.name = self._unique_project_name(imported_project.name)
+            self._projects.append(imported_project)
+            self._project_commands[imported_project.project_id] = (commands, options)
+            selected_project = imported_project
+        elif action == actions[1] and target is not None:
+            local_commands, local_options = self._project_commands.get(
+                target.project_id,
+                ([], TxLogOptions()),
+            )
+            self._project_commands[target.project_id] = (
+                self._merge_commands(local_commands, commands),
+                local_options,
+            )
+            selected_project = target
+        elif target is not None:
+            target.name = self._unique_project_name(imported_project.name, target.project_id)
+            target.match_type = imported_project.match_type
+            target.match_value = imported_project.match_value
+            self._project_commands[target.project_id] = (commands, options)
+            selected_project = target
+        else:
+            return
+
+        self._current_project = selected_project
+        self._load_project_state(selected_project.name)
+        self.save_project_configs(show_feedback=False)
+        self._refresh_projects_home()
+        QMessageBox.information(
+            self,
+            title,
+            f"项目“{selected_project.name}”已导入。",
         )
 
     def _choose_cloud_item(self, item_type: str) -> dict[str, object] | None:
@@ -2749,23 +3094,104 @@ class MainWindow(QMainWindow):
             )
             QMessageBox.information(self, "上传云端", "云端资料已覆盖。")
 
+    def _upload_project_payload(self, payload: dict[str, object]) -> None:
+        items = self.cloud.list_items("PROJECT")
+        box = QMessageBox(self)
+        box.setWindowTitle("上传云端项目")
+        box.setText("请选择上传方式")
+        new_button = box.addButton("新建云端项目", QMessageBox.ButtonRole.AcceptRole)
+        overwrite_button = box.addButton("覆盖已有项目", QMessageBox.ButtonRole.ActionRole)
+        merge_button = box.addButton("合并到已有项目", QMessageBox.ButtonRole.ActionRole)
+        overwrite_button.setEnabled(bool(items))
+        merge_button.setEnabled(bool(items))
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is new_button:
+            default_name = ""
+            if isinstance(payload.get("project"), dict):
+                default_name = str(payload["project"].get("name", ""))
+            name, accepted = QInputDialog.getText(
+                self,
+                "上传云端项目",
+                "云端项目名称：",
+                QLineEdit.EchoMode.Normal,
+                default_name,
+            )
+            if accepted and name.strip():
+                self.cloud.create_item("PROJECT", name.strip(), payload)
+                QMessageBox.information(self, "上传云端项目", "已创建云端项目。")
+            return
+        if box.clickedButton() not in {overwrite_button, merge_button}:
+            return
+        selected = self._choose_cloud_item("PROJECT")
+        if not selected:
+            return
+        upload_payload = payload
+        if box.clickedButton() is merge_button:
+            detail = self.cloud.get_item(str(selected["id"]))
+            cloud_project, cloud_commands, cloud_options = self._parse_project_payload(
+                detail.get("payload")
+            )
+            _local_project, local_commands, _local_options = self._parse_project_payload(payload)
+            upload_payload = {
+                "project": {
+                    "id": cloud_project.project_id,
+                    "name": cloud_project.name,
+                    "matchType": cloud_project.match_type,
+                    "matchValue": cloud_project.match_value,
+                    "displayOptions": display_options_to_json(cloud_options),
+                    "commands": [
+                        self._command_to_json(command, index)
+                        for index, command in enumerate(
+                            self._merge_commands(cloud_commands, local_commands)
+                        )
+                    ],
+                }
+            }
+        self.cloud.update_item(
+            str(selected["id"]),
+            str(selected["name"]),
+            upload_payload,
+            int(selected["revision"]),
+        )
+        QMessageBox.information(self, "上传云端项目", "云端项目已更新。")
+
     def import_projects(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "导入项目包",
+            "导入项目",
             str(self.app_dir),
-            "WZH BLE项目包 (*.txt *.json);;所有文件 (*.*)",
+            "WZH BLE项目 (*.txt *.json);;所有文件 (*.*)",
         )
         if not path:
             return
         try:
             text = Path(path).read_text(encoding="utf-8-sig")
-            item_type, payload = decode_document(text, "PROJECT_BUNDLE")
-            if item_type != "PROJECT_BUNDLE":
-                raise ValueError("请选择项目包文件")
-            self._apply_project_bundle(payload)
+            item_type, payload = decode_document(text)
+            if item_type == "PROJECT_BUNDLE":
+                values = payload.get("projects") if isinstance(payload, dict) else None
+                candidates = [item for item in values or [] if isinstance(item, dict)]
+                if not candidates:
+                    raise ValueError("旧项目包中没有可导入的项目")
+                names = [str(item.get("name") or f"项目{index + 1}") for index, item in enumerate(candidates)]
+                selected, accepted = QInputDialog.getItem(
+                    self,
+                    "导入旧项目包",
+                    "选择其中一个项目：",
+                    names,
+                    0,
+                    False,
+                )
+                if not accepted:
+                    return
+                payload = {"project": candidates[names.index(selected)]}
+                item_type = "PROJECT"
+            if item_type != "PROJECT":
+                raise ValueError("请选择单项目文件")
+            project, commands, options = self._parse_project_payload(payload)
+            self._apply_single_project(project, commands, options, "本地导入项目")
         except Exception as exc:
-            QMessageBox.critical(self, "导入项目包", str(exc))
+            QMessageBox.critical(self, "导入项目", str(exc))
 
     def load_project_configs(self) -> list[ProjectConfig]:
         defaults = default_project_configs()
@@ -2785,8 +3211,21 @@ class MainWindow(QMainWindow):
             if isinstance(raw_data, dict):
                 settings = raw_data.get("settings", {})
                 if isinstance(settings, dict):
-                    self._startup_animation_ms = normalize_startup_animation_ms(
-                        settings.get(STARTUP_ANIMATION_SETTING_KEY)
+                    if STARTUP_ANIMATION_FAST_SETTING_KEY in settings:
+                        self._startup_animation_fast = bool(
+                            settings.get(STARTUP_ANIMATION_FAST_SETTING_KEY)
+                        )
+                    else:
+                        # 兼容 V1.1：原 0.5 秒设置等价于 hajimi 快速模式。
+                        legacy_duration = normalize_startup_animation_ms(
+                            settings.get(STARTUP_ANIMATION_SETTING_KEY)
+                        )
+                        self._startup_animation_fast = (
+                            legacy_duration == STARTUP_ANIMATION_SHORT_MS
+                        )
+                    self._always_on_top = bool(settings.get("always_on_top", False))
+                    self._auto_scroll_logs = bool(
+                        settings.get(AUTO_SCROLL_LOG_SETTING_KEY, True)
                     )
             raw_projects = raw_data.get("projects", raw_data) if isinstance(raw_data, dict) else raw_data
             if not isinstance(raw_projects, list):
@@ -2845,7 +3284,9 @@ class MainWindow(QMainWindow):
         data = {
             "projects": serialized_projects,
             "settings": {
-                STARTUP_ANIMATION_SETTING_KEY: self._startup_animation_ms,
+                STARTUP_ANIMATION_FAST_SETTING_KEY: self._startup_animation_fast,
+                "always_on_top": self._always_on_top,
+                AUTO_SCROLL_LOG_SETTING_KEY: self._auto_scroll_logs,
             },
         }
         self.projects_path.write_text(
@@ -2866,33 +3307,44 @@ class MainWindow(QMainWindow):
 
     def export_projects(self) -> None:
         self._snapshot_current_project()
-        default_path = self.app_dir / "WZH_BLE_PROJECT_BUNDLE_V1.txt"
+        project = self._choose_local_project("本地导出项目")
+        if project is None:
+            return
+        safe_name = re.sub(r'[<>:"/\\|?*]+', "_", project.name).strip(" .") or "project"
+        default_path = self.app_dir / f"WZH_BLE_PROJECT_V2_{safe_name}.txt"
         path, _ = QFileDialog.getSaveFileName(
             self,
-            "导出项目包",
+            "导出项目",
             str(default_path),
-            "WZH BLE项目包 (*.txt)",
+            "WZH BLE项目 (*.txt)",
         )
         if not path:
             return
         try:
             Path(path).write_text(
-                encode_document("PROJECT_BUNDLE", self._project_bundle_payload()),
+                encode_document("PROJECT", self._project_payload(project)),
                 encoding="utf-8",
             )
         except Exception as exc:
-            QMessageBox.critical(self, "导出项目包", str(exc))
+            QMessageBox.critical(self, "导出项目", str(exc))
             return
-        QMessageBox.information(self, "导出项目包", f"项目包已保存到：\n{path}")
+        QMessageBox.information(self, "导出项目", f"项目已保存到：\n{path}")
 
     def cloud_import_projects(self) -> None:
         if not self._require_cloud_login():
             return
         try:
-            selected = self._choose_cloud_item("PROJECT_BUNDLE")
-            if selected:
-                detail = self.cloud.get_item(str(selected["id"]))
-                self._apply_project_bundle(detail.get("payload"))
+            selected = self._choose_cloud_item("PROJECT")
+            if not selected:
+                return
+            detail = self.cloud.get_item(str(selected["id"]))
+            cloud_project, commands, options = self._parse_project_payload(detail.get("payload"))
+            self._apply_single_project(
+                cloud_project,
+                commands,
+                options,
+                "云端导入项目",
+            )
         except CloudError as exc:
             self._update_cloud_status()
             QMessageBox.critical(self, "云端导入", str(exc))
@@ -2901,13 +3353,24 @@ class MainWindow(QMainWindow):
         if not self._require_cloud_login():
             return
         try:
-            self._upload_cloud_payload(
-                "PROJECT_BUNDLE",
-                self._project_bundle_payload(),
-            )
+            project = self._choose_local_project("上传云端项目")
+            if project is None:
+                return
+            self._upload_project_payload(self._project_payload(project))
         except CloudError as exc:
             self._update_cloud_status()
             QMessageBox.critical(self, "上传云端", str(exc))
+
+    def toggle_always_on_top(self, enabled: bool) -> None:
+        self._always_on_top = enabled
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+        self.home_page.set_topmost(enabled)
+        self.save_project_configs(show_feedback=False)
+        self.show()
+
+    def on_auto_scroll_logs_changed(self, enabled: bool) -> None:
+        self._auto_scroll_logs = enabled
+        self.save_project_configs(show_feedback=False)
 
     def configure_startup_animation(self) -> None:
         code, accepted = QInputDialog.getText(
@@ -2921,25 +3384,22 @@ class MainWindow(QMainWindow):
 
         normalized_code = code.strip().casefold()
         if normalized_code == "hajimi":
-            duration_ms = STARTUP_ANIMATION_SHORT_MS
-            duration_text = "0.5 秒"
+            fast_mode = True
         elif normalized_code == "haqi":
-            duration_ms = STARTUP_ANIMATION_FULL_MS
-            duration_text = "5 秒"
+            fast_mode = False
         else:
-            QMessageBox.warning(self, "哈气", "口令不正确。")
+            QMessageBox.warning(self, "哈气", "哈气失败")
             return
 
+        previous_fast_mode = self._startup_animation_fast
         previous_duration_ms = self._startup_animation_ms
-        self._startup_animation_ms = duration_ms
+        self._startup_animation_fast = fast_mode
+        self._startup_animation_ms = random_startup_animation_ms(fast_mode)
         if not self.save_project_configs(show_feedback=False):
+            self._startup_animation_fast = previous_fast_mode
             self._startup_animation_ms = previous_duration_ms
             return
-        QMessageBox.information(
-            self,
-            "哈气",
-            f"已保存，以后启动软件时将播放 {duration_text} 动画。",
-        )
+        QMessageBox.information(self, "哈气", "哈气成功")
 
     def _find_project(self, name: str) -> ProjectConfig | None:
         for project in self._projects:
@@ -3304,6 +3764,14 @@ class MainWindow(QMainWindow):
                 border-top-right-radius: 9px;
                 border-bottom-right-radius: 9px;
             }
+            QComboBox[modeSelector="true"] {
+                padding-left: 6px;
+                padding-right: 6px;
+            }
+            QComboBox[modeSelector="true"]::drop-down {
+                width: 0px;
+                background: transparent;
+            }
             QComboBox QAbstractItemView {
                 background: #111B2E;
                 color: #F4F7FB;
@@ -3437,7 +3905,7 @@ class MainWindow(QMainWindow):
         self.controller.reset_scan_results()
         self.scan_page.set_scanning(True)
         match_summary = self._current_project.match_summary() if self._current_project else "所有 BLE 设备"
-        self.scan_page.set_status(f"正在扫描 {match_summary}，RSSI 每秒更新...")
+        self.scan_page.set_status(f"正在扫描 {match_summary}，结果每3秒按信号强度更新...")
         self._scan_tick()
         self.scan_timer.start()
 
@@ -3689,12 +4157,16 @@ class MainWindow(QMainWindow):
 
     def on_ble_log(self, message: str, tag: str) -> None:
         self.terminal_page.add_log(message, tag)
-        if tag == "rx":
-            self._rx_history.append(message)
-            if self.terminal_page.save_rx_checkbox.isChecked():
-                if self._rx_log_handle is None:
-                    self._start_rx_log_capture()
-                self._append_rx_log_line(message)
+
+    def on_ble_raw_log(self, timestamp: str, payload: object, tag: str) -> None:
+        if tag != "rx" or not isinstance(payload, bytes):
+            return
+        message = format_lossless_rx_log(payload, timestamp)
+        self._rx_history.append(message)
+        if self.terminal_page.save_rx_checkbox.isChecked():
+            if self._rx_log_handle is None:
+                self._start_rx_log_capture()
+            self._append_rx_log_line(message)
 
     def on_ble_error(self, message: str) -> None:
         self._stay_on_scan_after_connect_address = None
@@ -3743,7 +4215,9 @@ class MainWindow(QMainWindow):
 
         try:
             raw_text = self.commands_path.read_text(encoding="utf-8")
-            if raw_text.lstrip("\ufeff \t\r\n").startswith(COMMAND_LIST_MAGIC):
+            if raw_text.lstrip("\ufeff \t\r\n").startswith(
+                (COMMAND_LIST_MAGIC, COMMAND_LIST_MAGIC_V1)
+            ):
                 item_type, payload = decode_document(raw_text, "COMMAND_LIST")
                 if item_type != "COMMAND_LIST":
                     raise ValueError("命令文件类型错误")
@@ -3827,15 +4301,16 @@ class MainWindow(QMainWindow):
             except ValueError:
                 invalid_lines.append(index)
                 continue
-            if interval_ms <= 0:
+            if interval_ms < 0:
                 invalid_lines.append(index)
                 continue
+            if 0 < interval_ms < 10:
+                interval_ms = 10
             configs.append(
                 CommandConfig(
                     mode=mode,
                     interval_ms=interval_ms,
                     content=content,
-                    label=f"命令 {len(configs) + 1}",
                 )
             )
 
@@ -3874,7 +4349,7 @@ class MainWindow(QMainWindow):
 
     def export_commands(self) -> None:
         project_name = self._current_project.name if self._current_project else "commands"
-        default_path = self.app_dir / f"{sanitize_filename(project_name)}_COMMAND_LIST_V1.txt"
+        default_path = self.app_dir / f"{sanitize_filename(project_name)}_COMMAND_LIST_V2.txt"
         path, _ = QFileDialog.getSaveFileName(
             self,
             "导出命令列表",
@@ -3897,10 +4372,20 @@ class MainWindow(QMainWindow):
         if not self._require_cloud_login():
             return
         try:
-            selected = self._choose_cloud_item("COMMAND_LIST")
+            selected = self._choose_cloud_item("PROJECT")
             if selected:
                 detail = self.cloud.get_item(str(selected["id"]))
-                self._apply_command_payload(detail.get("payload"))
+                _project, commands, _options = self._parse_project_payload(
+                    detail.get("payload")
+                )
+                self._apply_command_payload(
+                    {
+                        "commands": [
+                            self._command_to_json(command, index)
+                            for index, command in enumerate(commands)
+                        ]
+                    }
+                )
         except CloudError as exc:
             self._update_cloud_status()
             QMessageBox.critical(self, "云端导入", str(exc))
@@ -3909,7 +4394,11 @@ class MainWindow(QMainWindow):
         if not self._require_cloud_login():
             return
         try:
-            self._upload_cloud_payload("COMMAND_LIST", self._command_payload())
+            if self._current_project is None:
+                QMessageBox.warning(self, "上传云端", "当前没有项目。")
+                return
+            self._snapshot_current_project()
+            self._upload_project_payload(self._project_payload(self._current_project))
         except CloudError as exc:
             self._update_cloud_status()
             QMessageBox.critical(self, "上传云端", str(exc))

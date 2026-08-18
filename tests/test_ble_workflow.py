@@ -8,8 +8,9 @@ from unittest.mock import AsyncMock, Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPlainTextEdit, QPushButton
 
 import main
 
@@ -105,6 +106,7 @@ class BleWorkflowTests(unittest.TestCase):
     def test_application_metadata_version_and_icon_share_one_source(self):
         expected_name = f"{main.APP_NAME_PREFIX}-{main.APP_VERSION}"
         self.assertRegex(main.APP_VERSION, r"^V\d+\.\d+$")
+        self.assertEqual(expected_name, "BLE上位机-下品灵器-南北绿豆-V1.2")
         self.assertEqual(
             main.APP_DISPLAY_NAME,
             f"{main.APP_NAME_PREFIX}-{main.APP_VERSION}",
@@ -149,40 +151,55 @@ class BleWorkflowTests(unittest.TestCase):
         window.controller.shutdown()
         window.deleteLater()
 
-    def test_home_hachi_button_follows_project_export(self):
+    def test_topmost_button_is_beside_outer_home_title(self):
         window = main.MainWindow()
 
-        upload_index = window.home_page.actions_layout.indexOf(
-            window.home_page.cloud_upload_button
+        topmost_index = window.home_page.title_layout.indexOf(
+            window.home_page.topmost_button
         )
-        hachi_index = window.home_page.actions_layout.indexOf(
-            window.home_page.hachi_button
+        title_index = window.home_page.title_layout.indexOf(
+            next(
+                label
+                for label in window.home_page.findChildren(QLabel)
+                if label.objectName() == "titleLabel"
+            )
         )
         self.assertEqual(window.home_page.hachi_button.text(), "哈气")
-        self.assertEqual(hachi_index, upload_index + 1)
+        self.assertEqual(topmost_index, title_index + 1)
+        self.assertEqual(
+            window.home_page.actions_layout.indexOf(window.home_page.topmost_button),
+            -1,
+        )
 
         window.controller.shutdown()
         window.deleteLater()
 
-    def test_hachi_codes_select_and_save_startup_duration(self):
+    def test_hachi_codes_select_and_save_random_startup_mode(self):
         window = main.MainWindow()
 
-        for code, expected_duration in (
-            ("hajimi", main.STARTUP_ANIMATION_SHORT_MS),
-            ("haqi", main.STARTUP_ANIMATION_FULL_MS),
+        for code, expected_fast, random_duration in (
+            ("hajimi", True, 345),
+            ("haqi", False, 2345),
         ):
             with (
                 patch.object(main.QInputDialog, "getText", return_value=(code, True)),
+                patch.object(
+                    main,
+                    "random_startup_animation_ms",
+                    return_value=random_duration,
+                ),
                 patch.object(
                     window,
                     "save_project_configs",
                     return_value=True,
                 ) as save,
-                patch.object(main.QMessageBox, "information"),
+                patch.object(main.QMessageBox, "information") as information,
             ):
                 window.configure_startup_animation()
-            self.assertEqual(window._startup_animation_ms, expected_duration)
+            self.assertEqual(window._startup_animation_fast, expected_fast)
+            self.assertEqual(window._startup_animation_ms, random_duration)
             save.assert_called_once_with(show_feedback=False)
+            self.assertEqual(information.call_args.args[2], "哈气成功")
 
         with (
             patch.object(main.QInputDialog, "getText", return_value=("wrong", True)),
@@ -191,12 +208,12 @@ class BleWorkflowTests(unittest.TestCase):
         ):
             window.configure_startup_animation()
         save.assert_not_called()
-        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[2], "哈气失败")
 
         window.controller.shutdown()
         window.deleteLater()
 
-    def test_startup_duration_defaults_and_round_trips_in_project_config(self):
+    def test_startup_duration_random_ranges_and_mode_round_trip(self):
         self.assertEqual(
             main.normalize_startup_animation_ms(None),
             main.STARTUP_ANIMATION_DEFAULT_MS,
@@ -206,8 +223,20 @@ class BleWorkflowTests(unittest.TestCase):
             main.STARTUP_ANIMATION_DEFAULT_MS,
         )
 
+        with patch.object(main.random, "randint", side_effect=[777, 4321]) as randint:
+            self.assertEqual(main.random_startup_animation_ms(True), 777)
+            self.assertEqual(main.random_startup_animation_ms(False), 4321)
+        self.assertEqual(
+            randint.call_args_list[0].args,
+            (main.STARTUP_ANIMATION_MIN_MS, main.STARTUP_ANIMATION_FAST_MAX_MS),
+        )
+        self.assertEqual(
+            randint.call_args_list[1].args,
+            (main.STARTUP_ANIMATION_MIN_MS, main.STARTUP_ANIMATION_NORMAL_MAX_MS),
+        )
+
         window = main.MainWindow()
-        window._startup_animation_ms = main.STARTUP_ANIMATION_SHORT_MS
+        window._startup_animation_fast = True
         with (
             patch.object(Path, "mkdir"),
             patch.object(Path, "write_text") as write_text,
@@ -215,12 +244,11 @@ class BleWorkflowTests(unittest.TestCase):
             window._write_project_file(window._projects)
 
         exported = json.loads(write_text.call_args.args[0])
-        self.assertEqual(
-            exported["settings"][main.STARTUP_ANIMATION_SETTING_KEY],
-            main.STARTUP_ANIMATION_SHORT_MS,
+        self.assertTrue(
+            exported["settings"][main.STARTUP_ANIMATION_FAST_SETTING_KEY]
         )
 
-        window._startup_animation_ms = main.STARTUP_ANIMATION_DEFAULT_MS
+        window._startup_animation_fast = False
         with (
             patch.object(Path, "exists", return_value=True),
             patch.object(
@@ -231,10 +259,7 @@ class BleWorkflowTests(unittest.TestCase):
         ):
             loaded_projects = window.load_project_configs()
         self.assertTrue(loaded_projects)
-        self.assertEqual(
-            window._startup_animation_ms,
-            main.STARTUP_ANIMATION_SHORT_MS,
-        )
+        self.assertTrue(window._startup_animation_fast)
 
         window.controller.shutdown()
         window.deleteLater()
@@ -811,6 +836,43 @@ class BleWorkflowTests(unittest.TestCase):
             "[12:34:56.789] RX  UTF8: A",
         )
 
+    def test_utf8_log_escapes_control_and_invalid_bytes_for_complete_copy(self):
+        payload = b"\x05\x00A\r\n\t\xff\xe4\xb8\xad"
+
+        formatted = main.format_bytes(payload, show_hex=True, show_utf8=True)
+
+        self.assertEqual(
+            formatted,
+            (
+                "HEX: 05 00 41 0D 0A 09 FF E4 B8 AD"
+                f"{main.LOG_SECTION_SEPARATOR}"
+                r"UTF8: \x05\x00A\r\n\t\xff中"
+            ),
+        )
+        self.assertNotIn("\x00", formatted)
+
+    def test_log_widget_plain_text_contains_full_payload_after_nul_byte(self):
+        message = main.format_rx_log(
+            b"\x05\x00\x00\xffOFF",
+            "12:34:56.789",
+            main.TxLogOptions(True, True, True),
+        )
+        log_output = QPlainTextEdit()
+        cursor = QTextCursor(log_output.document())
+
+        cursor.insertText(message)
+
+        plain_text = log_output.toPlainText()
+        self.assertEqual(plain_text, message)
+        self.assertIn(r"UTF8: \x05\x00\x00\xffOFF", plain_text)
+        self.assertNotIn("\x00", plain_text)
+        log_output.selectAll()
+        self.assertEqual(log_output.textCursor().selectedText(), message)
+        log_output.copy()
+        QApplication.processEvents()
+        self.assertEqual(QApplication.clipboard().text(), message)
+        log_output.deleteLater()
+
     def test_receive_notifications_use_current_global_options(self):
         controller = main.BleController()
         logs = []
@@ -848,6 +910,42 @@ class BleWorkflowTests(unittest.TestCase):
         dispatch.assert_called_once_with(b"A", False)
         row.deleteLater()
 
+    def test_command_timer_supports_zero_minimum_and_long_intervals(self):
+        dispatch_one = Mock(return_value=True)
+        dispatch_two = Mock(return_value=True)
+        first = main.CommandRow(
+            dispatch_one,
+            Mock(),
+            main.CommandConfig(mode="UTF-8", interval_ms=10, content="A"),
+        )
+        second = main.CommandRow(
+            dispatch_two,
+            Mock(),
+            main.CommandConfig(mode="UTF-8", interval_ms=20, content="B"),
+        )
+        first.set_connected(True)
+        second.set_connected(True)
+
+        first.interval_spin.setText("0")
+        with patch.object(main.QMessageBox, "information"):
+            first._toggle_timer()
+        self.assertFalse(first.timer.isActive())
+        dispatch_one.assert_not_called()
+
+        first.interval_spin.setText("9999999999999")
+        first._toggle_timer()
+        second._toggle_timer()
+        self.assertTrue(first.timer.isActive())
+        self.assertTrue(second.timer.isActive())
+        self.assertEqual(first._timer_interval_ms, 9_999_999_999_999)
+        self.assertEqual(first._timer_chunk_ms, first.QT_TIMER_MAX_MS)
+        self.assertEqual(first.to_config().interval_ms, 9_999_999_999_999)
+
+        first.stop_timer()
+        second.stop_timer()
+        first.deleteLater()
+        second.deleteLater()
+
     def test_terminal_global_log_options_drive_manual_and_custom_sends(self):
         window = main.MainWindow()
         options = main.TxLogOptions(
@@ -865,7 +963,7 @@ class BleWorkflowTests(unittest.TestCase):
         ]
         self.assertEqual(
             [checkbox.text() for checkbox in global_checkboxes],
-            ["时间", "HEX", "UTF-8"],
+            ["时间", "HEX", "UTF-8", "滚动"],
         )
         self.assertEqual(window.terminal_page.get_tx_log_options(), options)
 
@@ -938,7 +1036,7 @@ class BleWorkflowTests(unittest.TestCase):
             self.assertEqual(loaded[0].mode, expected.mode)
             self.assertEqual(loaded[0].interval_ms, expected.interval_ms)
             self.assertEqual(loaded[0].content, expected.content)
-            self.assertTrue(loaded[0].label)
+            self.assertFalse(hasattr(loaded[0], "label"))
             self.assertEqual(
                 window.terminal_page.get_tx_log_options(),
                 expected_options,
@@ -1008,6 +1106,43 @@ class BleWorkflowTests(unittest.TestCase):
 
         window.controller.shutdown()
         window.deleteLater()
+
+    def test_incoming_log_preserves_current_text_selection(self):
+        window = main.MainWindow()
+        output = window.terminal_page.log_output
+        window.terminal_page.add_log("first complete log", "rx")
+        cursor = output.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(5, main.QTextCursor.MoveMode.KeepAnchor)
+        output.setTextCursor(cursor)
+
+        window.terminal_page.add_log("second complete log", "rx")
+
+        current = output.textCursor()
+        self.assertEqual(current.selectedText(), "first")
+        self.assertIn("first complete log", output.toPlainText())
+        self.assertIn("second complete log", output.toPlainText())
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_log_auto_scroll_checkbox_defaults_on_and_can_be_disabled(self):
+        callbacks = [lambda *_args: None for _ in range(13)]
+        page = main.TerminalPage(*callbacks)
+        checkbox = page.auto_scroll_checkbox
+
+        self.assertEqual(checkbox.text(), "滚动")
+        self.assertTrue(checkbox.isChecked())
+        with patch.object(page, "_scroll_log_to_bottom") as scroll:
+            page.add_log("auto scroll log", "rx")
+        scroll.assert_called_once()
+
+        checkbox.setChecked(False)
+        with patch.object(page, "_scroll_log_to_bottom") as scroll:
+            page.add_log("stay at current position", "rx")
+        scroll.assert_not_called()
+
+        page.deleteLater()
 
 if __name__ == "__main__":
     unittest.main()

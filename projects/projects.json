@@ -12,8 +12,7 @@
       },
       "commands": [
         {
-          "id": "command-1",
-          "label": "命令 1",
+          "id": "command-1-0bd01294",
           "mode": "ESCAPED_STRING",
           "intervalMs": 1000,
           "content": ""
@@ -34,6 +33,8 @@
     }
   ],
   "settings": {
-    "startup_animation_ms": 500
+    "startup_animation_fast": true,
+    "always_on_top": false,
+    "auto_scroll_logs": false
   }
 }

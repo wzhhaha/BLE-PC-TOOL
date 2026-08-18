@@ -7,7 +7,7 @@
 - Evidence reviewed: `main.py` 中的 PySide6 页面结构、控件对象名、布局尺寸及 `MainWindow.apply_styles()`；仓库内未发现既有品牌资产、设计稿或截图基线。
 
 ## Brand
-- Product identity: 应用名称固定为“BLE上位机-所属宗门南北绿豆宗-{版本号}”，以猫咪图作为 Windows EXE、任务栏和窗口图标。
+- Product identity: 应用名称固定为“BLE上位机-下品灵器-南北绿豆-{版本号}”，以猫咪图作为 Windows EXE、任务栏和窗口图标。
 - Personality: 专业、克制、精密，接近现代开发工具与硬件控制台，而不是消费级娱乐应用。
 - Trust signals: 清晰连接状态、高对比数据、稳定操作反馈、危险操作与主操作明显区分。
 - Avoid: 大面积高饱和蓝绿、纯白输入框、厚重实色卡片、过量阴影、霓虹发光和低对比灰字。

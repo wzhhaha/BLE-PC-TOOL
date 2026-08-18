@@ -20,7 +20,9 @@ from typing import Any
 
 
 DEFAULT_SERVER_URL = "http://175.178.184.119:8080"
-COMMAND_LIST_MAGIC = "# WZH_BLE_COMMAND_LIST_V1"
+COMMAND_LIST_MAGIC = "# WZH_BLE_COMMAND_LIST_V2"
+COMMAND_LIST_MAGIC_V1 = "# WZH_BLE_COMMAND_LIST_V1"
+PROJECT_MAGIC = "# WZH_BLE_PROJECT_V2"
 PROJECT_BUNDLE_MAGIC = "# WZH_BLE_PROJECT_BUNDLE_V1"
 SETTINGS_FILE_NAME = "ble_cloud_settings.json"
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -350,15 +352,23 @@ def cloud_mode_to_pc(mode: str) -> str:
 
 
 def encode_document(item_type: str, payload: dict[str, Any]) -> str:
-    magic = COMMAND_LIST_MAGIC if item_type == "COMMAND_LIST" else PROJECT_BUNDLE_MAGIC
+    magic = {
+        "COMMAND_LIST": COMMAND_LIST_MAGIC,
+        "PROJECT": PROJECT_MAGIC,
+        "PROJECT_BUNDLE": PROJECT_BUNDLE_MAGIC,
+    }.get(item_type)
+    if magic is None:
+        raise ValueError(f"不支持的文档类型: {item_type}")
     return f"{magic}\n{json.dumps(payload, ensure_ascii=False, indent=2)}\n"
 
 
 def decode_document(text: str, expected_type: str | None = None) -> tuple[str, dict[str, Any]]:
     stripped = text.lstrip("\ufeff \t\r\n")
     first, separator, remainder = stripped.partition("\n")
-    if first.strip() == COMMAND_LIST_MAGIC:
+    if first.strip() in {COMMAND_LIST_MAGIC, COMMAND_LIST_MAGIC_V1}:
         return "COMMAND_LIST", _require_object(json.loads(remainder))
+    if first.strip() == PROJECT_MAGIC:
+        return "PROJECT", _require_object(json.loads(remainder))
     if first.strip() == PROJECT_BUNDLE_MAGIC:
         return "PROJECT_BUNDLE", _require_object(json.loads(remainder))
 
@@ -369,7 +379,7 @@ def decode_document(text: str, expected_type: str | None = None) -> tuple[str, d
         pass
     if isinstance(parsed, dict) and isinstance(parsed.get("projects"), list):
         return "PROJECT_BUNDLE", _legacy_projects_payload(parsed)
-    if expected_type == "PROJECT_BUNDLE":
+    if expected_type in {"PROJECT", "PROJECT_BUNDLE"}:
         raise ValueError("该文件不是有效的项目包")
     return "COMMAND_LIST", _legacy_command_payload(stripped)
 
@@ -431,7 +441,6 @@ def _legacy_command_payload(text: str) -> dict[str, Any]:
         commands.append(
             {
                 "id": f"legacy-command-{line_number}",
-                "label": f"命令 {len(commands) + 1}",
                 "mode": pc_mode_to_cloud(mode),
                 "intervalMs": int(interval),
                 "content": content,
@@ -443,4 +452,3 @@ def _legacy_command_payload(text: str) -> dict[str, Any]:
         "displayOptions": options,
         "commands": commands,
     }
-
