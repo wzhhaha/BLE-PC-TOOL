@@ -3,19 +3,51 @@ from __future__ import annotations
 import asyncio
 import codecs
 import concurrent.futures
+import ctypes
 import json
+import logging
+import os
 import random
 import re
 import sys
 import threading
+import time
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, TextIO
 from uuid import uuid4
 
-from PySide6.QtCore import QEvent, QObject, QRegularExpression, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QRegularExpressionValidator, QTextCharFormat, QTextCursor
+try:
+    import winreg
+except ImportError:  # pragma: no cover - non-Windows development hosts.
+    winreg = None
+
+from PySide6.QtCore import (
+    QEvent,
+    QMimeData,
+    QObject,
+    QPoint,
+    QRect,
+    QRegularExpression,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QCursor,
+    QFont,
+    QFontDatabase,
+    QIcon,
+    QRegularExpressionValidator,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -27,15 +59,20 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
+    QSlider,
     QSplitter,
     QStackedWidget,
     QTextEdit,
@@ -56,12 +93,20 @@ from ble_cloud import (
     encode_document,
     pc_mode_to_cloud,
 )
+from windows_share import reveal_file_in_explorer
+
+LOGGER = logging.getLogger(__name__)
 
 
 APP_VERSION = "V1.2"
 APP_NAME_PREFIX = "BLE上位机-下品灵器-南北绿豆"
 APP_DISPLAY_NAME = f"{APP_NAME_PREFIX}-{APP_VERSION}"
 APP_ICON_RESOURCE = Path("assets") / "app_icon.ico"
+SYSTEM_CJK_FONT_RESOURCES = (
+    Path("Fonts") / "msyh.ttc",
+    Path("Fonts") / "msyhbd.ttc",
+    Path("Fonts") / "msyhl.ttc",
+)
 STARTUP_VIDEO_SHORT_RESOURCE = Path("assets") / "startup_animation_short.mp4"
 STARTUP_VIDEO_FULL_RESOURCE = Path("assets") / "startup_animation_full.mp4"
 STARTUP_ANIMATION_DEFAULT_MS = 5000
@@ -74,15 +119,36 @@ STARTUP_ANIMATION_NORMAL_MAX_MS = 5000
 STARTUP_ANIMATION_SETTING_KEY = "startup_animation_ms"
 STARTUP_ANIMATION_FAST_SETTING_KEY = "startup_animation_fast"
 AUTO_SCROLL_LOG_SETTING_KEY = "auto_scroll_logs"
+UI_TEXT_SCALE_SETTING_KEY = "ui_text_scale_percent"
+UI_BUTTON_SCALE_SETTING_KEY = "ui_button_scale_percent"
+UI_THEME_MODE_SETTING_KEY = "ui_theme_mode"
+UI_THEME_SETTING_KEY = UI_THEME_MODE_SETTING_KEY
+UI_SCALE_DEFAULT = 100
+UI_SCALE_MIN = 80
+UI_SCALE_MAX = 160
+UI_SCALE_STEP = 5
+UI_THEME_SYSTEM = "system"
+UI_THEME_LIGHT = "light"
+UI_THEME_DARK = "dark"
+UI_THEME_MODES = (UI_THEME_SYSTEM, UI_THEME_LIGHT, UI_THEME_DARK)
+MIN_WINDOW_WIDTH = 600
+MIN_WINDOW_HEIGHT = 480
+SHARE_LOG_DIR_NAME = "share"
+SHARE_LOG_MAX_AGE_SECONDS = 24 * 60 * 60
 
 SEND_MODES = ("HEX", "UTF-8", "字符串")
 MAX_VISIBLE_LOG_BYTES = 10 * 1024 * 1024
 COMMANDS_FILE_NAME = "commands.txt"
 COMMAND_LOG_OPTIONS_HEADER = "# BLE_TOOL_LOG_OPTIONS"
 LOG_SECTION_SEPARATOR = " \u2502 "
-LOG_TIMESTAMP_COLOR = "#22D3EE"
-LOG_SEPARATOR_COLOR = "#F472B6"
-LOG_TEXT_COLOR = "#DCE7F5"
+LOG_TIMESTAMP_COLOR = "#5856D6"
+LOG_SEPARATOR_COLOR = "#86868B"
+LOG_TEXT_COLOR = "#1D1D1F"
+LOG_ERROR_COLOR = "#D70015"
+LOG_TX_COLOR = "#8A3800"
+LOG_RX_COLOR = "#002D9C"
+LOG_TX_UTF8_COLOR = "#BA4E00"
+LOG_RX_UTF8_COLOR = "#0F62FE"
 LOG_TIMESTAMP_PATTERN = re.compile(r"^\[\d{2}:\d{2}:\d{2}\.\d{3}\]")
 PROJECTS_DIR_NAME = "projects"
 PROJECTS_FILE_NAME = "projects.json"
@@ -100,6 +166,361 @@ MATCH_TYPE_LABELS = {
     MATCH_TYPE_NAME_EXACT: "名称全匹配",
     MATCH_TYPE_MAC_CONTAINS: "MAC 地址包含匹配",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class ThemeTokens:
+    mode: str
+    canvas: str
+    surface_1: str
+    surface_2: str
+    surface_hover: str
+    text: str
+    text_muted: str
+    text_subtle: str
+    border: str
+    border_strong: str
+    primary: str
+    primary_hover: str
+    primary_pressed: str
+    secondary: str
+    secondary_hover: str
+    secondary_pressed: str
+    danger: str
+    danger_hover: str
+    danger_pressed: str
+    warning: str
+    success: str
+    info: str
+    disabled_bg: str
+    disabled_text: str
+    log_bg: str
+    log_text: str
+    log_timestamp: str
+    log_separator: str
+    log_error: str
+    log_tx: str
+    log_tx_utf8: str
+    log_rx: str
+    log_rx_utf8: str
+    selection_bg: str
+    selection_text: str
+    tooltip_bg: str
+    tooltip_text: str
+
+
+LIGHT_THEME = ThemeTokens(
+    mode=UI_THEME_LIGHT,
+    canvas="#F5F5F7",
+    surface_1="#FFFFFF",
+    surface_2="#FAFAFC",
+    surface_hover="#F0F7FF",
+    text="#1D1D1F",
+    text_muted="#6E6E73",
+    text_subtle="#86868B",
+    border="#D2D2D7",
+    border_strong="#A1A1A6",
+    primary="#0066CC",
+    primary_hover="#0071E3",
+    primary_pressed="#004A99",
+    secondary="#FFFFFF",
+    secondary_hover="#F5F5F7",
+    secondary_pressed="#E8E8ED",
+    danger="#D70015",
+    danger_hover="#B80012",
+    danger_pressed="#8F0010",
+    warning="#B25000",
+    success="#248A3D",
+    info="#0066CC",
+    disabled_bg="#E8E8ED",
+    disabled_text="#A1A1A6",
+    log_bg="#FFFFFF",
+    log_text="#1D1D1F",
+    log_timestamp="#5856D6",
+    log_separator="#86868B",
+    log_error="#D70015",
+    log_tx="#8A3800",
+    log_tx_utf8="#BA4E00",
+    log_rx="#002D9C",
+    log_rx_utf8="#0F62FE",
+    selection_bg="#0F62FE",
+    selection_text="#FFFFFF",
+    tooltip_bg="#2C2C2E",
+    tooltip_text="#FFFFFF",
+)
+
+
+DARK_THEME = ThemeTokens(
+    mode=UI_THEME_DARK,
+    canvas="#1D1D1F",
+    surface_1="#272729",
+    surface_2="#2A2A2C",
+    surface_hover="#303033",
+    text="#F5F5F7",
+    text_muted="#D2D2D7",
+    text_subtle="#A1A1A6",
+    border="#424245",
+    border_strong="#6E6E73",
+    primary="#2997FF",
+    primary_hover="#409CFF",
+    primary_pressed="#0071E3",
+    secondary="#2A2A2C",
+    secondary_hover="#343437",
+    secondary_pressed="#3A3A3C",
+    danger="#FF453A",
+    danger_hover="#FF6961",
+    danger_pressed="#D70015",
+    warning="#FF9F0A",
+    success="#32D74B",
+    info="#64D2FF",
+    disabled_bg="#3A3A3C",
+    disabled_text="#6E6E73",
+    log_bg="#1D1D1F",
+    log_text="#F5F5F7",
+    log_timestamp="#BF5AF2",
+    log_separator="#A1A1A6",
+    log_error="#FF6961",
+    log_tx="#FF832B",
+    log_tx_utf8="#FFB784",
+    log_rx="#4589FF",
+    log_rx_utf8="#A6C8FF",
+    selection_bg="#0F62FE",
+    selection_text="#FFFFFF",
+    tooltip_bg="#F4F4F4",
+    tooltip_text="#161616",
+)
+
+
+DESKTOP_THEMES = {
+    UI_THEME_LIGHT: LIGHT_THEME,
+    UI_THEME_DARK: DARK_THEME,
+}
+
+_REGISTERED_FONT_IDS: list[int] = []
+
+GWL_STYLE = -16
+WS_THICKFRAME = 0x00040000
+WS_SYSMENU = 0x00080000
+WS_MINIMIZEBOX = 0x00020000
+WS_MAXIMIZEBOX = 0x00010000
+WINDOW_RESIZABLE_STYLE = WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+WINDOW_FRAME_REFRESH_FLAGS = (
+    SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+)
+HTCLIENT = 1
+HTCAPTION = 2
+HTMAXBUTTON = 9
+HTLEFT = 10
+HTRIGHT = 11
+HTTOP = 12
+HTTOPLEFT = 13
+HTTOPRIGHT = 14
+HTBOTTOM = 15
+HTBOTTOMLEFT = 16
+HTBOTTOMRIGHT = 17
+RESIZE_BORDER_PX = 8
+_HT_TO_QT_EDGES = {
+    HTLEFT: Qt.Edge.LeftEdge,
+    HTRIGHT: Qt.Edge.RightEdge,
+    HTTOP: Qt.Edge.TopEdge,
+    HTBOTTOM: Qt.Edge.BottomEdge,
+    HTTOPLEFT: Qt.Edge.TopEdge | Qt.Edge.LeftEdge,
+    HTTOPRIGHT: Qt.Edge.TopEdge | Qt.Edge.RightEdge,
+    HTBOTTOMLEFT: Qt.Edge.BottomEdge | Qt.Edge.LeftEdge,
+    HTBOTTOMRIGHT: Qt.Edge.BottomEdge | Qt.Edge.RightEdge,
+}
+
+
+def resize_hit_test(
+    local_point: QPoint,
+    width: int,
+    height: int,
+    border: int = RESIZE_BORDER_PX,
+    enabled: bool = True,
+) -> int | None:
+    if not enabled or width <= 0 or height <= 0:
+        return None
+    x = local_point.x()
+    y = local_point.y()
+    left = x < border
+    right = x >= width - border
+    top = y < border
+    bottom = y >= height - border
+    if top and left:
+        return HTTOPLEFT
+    if top and right:
+        return HTTOPRIGHT
+    if bottom and left:
+        return HTBOTTOMLEFT
+    if bottom and right:
+        return HTBOTTOMRIGHT
+    if left:
+        return HTLEFT
+    if right:
+        return HTRIGHT
+    if top:
+        return HTTOP
+    if bottom:
+        return HTBOTTOM
+    return None
+
+
+def resize_edges_for_hit(hit_code: int | None) -> Qt.Edges:
+    edges = _HT_TO_QT_EDGES.get(hit_code)
+    return Qt.Edges() if edges is None else Qt.Edges(edges)
+
+
+def native_resize_hit_test(
+    screen_point: QPoint,
+    window_origin: QPoint,
+    window_width: int,
+    window_height: int,
+    dpi: int = 96,
+    enabled: bool = True,
+) -> int | None:
+    """Hit-test entirely in Win32 physical pixels.
+
+    ``WM_NCHITTEST`` provides native screen pixels while Qt widget geometry is
+    device-independent. Mixing those coordinate spaces works by accident on
+    the primary display, but creates a large false resize zone on a secondary
+    display with a different scale factor. The native geometry must be the
+    outer window rect; the client rect can end inside visible content after
+    restoring ``WS_THICKFRAME`` on a frameless Qt window.
+    """
+    effective_dpi = dpi if dpi > 0 else 96
+    border = max(1, round(RESIZE_BORDER_PX * effective_dpi / 96))
+    return resize_hit_test(
+        QPoint(
+            screen_point.x() - window_origin.x(),
+            screen_point.y() - window_origin.y(),
+        ),
+        window_width,
+        window_height,
+        border,
+        enabled,
+    )
+
+
+def get_win32_window_geometry(
+    hwnd: int,
+    user32=None,
+) -> tuple[QPoint, int, int, int] | None:
+    """Return outer window origin, size and DPI in one native coordinate space."""
+    if sys.platform != "win32" or hwnd <= 0:
+        return None
+    try:
+        user32 = user32 or ctypes.windll.user32
+        user32.GetWindowRect.argtypes = (
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.RECT),
+        )
+        user32.GetWindowRect.restype = wintypes.BOOL
+        handle = wintypes.HWND(hwnd)
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(handle, ctypes.byref(rect)):
+            return None
+        width = int(rect.right - rect.left)
+        height = int(rect.bottom - rect.top)
+        if width <= 0 or height <= 0:
+            return None
+        dpi = 96
+        get_dpi = getattr(user32, "GetDpiForWindow", None)
+        if get_dpi is not None:
+            get_dpi.argtypes = (wintypes.HWND,)
+            get_dpi.restype = wintypes.UINT
+            dpi = int(get_dpi(handle)) or 96
+        return QPoint(int(rect.left), int(rect.top)), width, height, dpi
+    except Exception as exc:
+        LOGGER.debug("Unable to read native window geometry: %s", exc)
+        return None
+
+
+def native_screen_point_from_lparam(lparam: int) -> QPoint:
+    return QPoint(
+        ctypes.c_short(lparam & 0xFFFF).value,
+        ctypes.c_short((lparam >> 16) & 0xFFFF).value,
+    )
+
+
+def _configure_win32_window_style_api(user32) -> tuple[Callable, Callable]:
+    if ctypes.sizeof(ctypes.c_void_p) == 8 and hasattr(user32, "GetWindowLongPtrW"):
+        get_window_long = user32.GetWindowLongPtrW
+        set_window_long = user32.SetWindowLongPtrW
+        long_result_type = ctypes.c_ssize_t
+    else:
+        get_window_long = user32.GetWindowLongW
+        set_window_long = user32.SetWindowLongW
+        long_result_type = ctypes.c_long
+
+    get_window_long.argtypes = (wintypes.HWND, ctypes.c_int)
+    get_window_long.restype = long_result_type
+    set_window_long.argtypes = (wintypes.HWND, ctypes.c_int, long_result_type)
+    set_window_long.restype = long_result_type
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    )
+    user32.SetWindowPos.restype = wintypes.BOOL
+    return get_window_long, set_window_long
+
+
+def apply_windows_resizable_style(
+    hwnd: int,
+    user32=None,
+    kernel32=None,
+) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = user32 or ctypes.windll.user32
+        kernel32 = kernel32 or ctypes.windll.kernel32
+        get_window_long, set_window_long = _configure_win32_window_style_api(user32)
+
+        kernel32.SetLastError(0)
+        style = get_window_long(wintypes.HWND(hwnd), GWL_STYLE)
+        last_error = kernel32.GetLastError()
+        if style == 0 and last_error:
+            LOGGER.debug("GetWindowLong failed while enabling resize: %s", last_error)
+            return False
+
+        new_style = int(style) | WINDOW_RESIZABLE_STYLE
+        kernel32.SetLastError(0)
+        previous_style = set_window_long(
+            wintypes.HWND(hwnd),
+            GWL_STYLE,
+            type(style)(new_style),
+        )
+        last_error = kernel32.GetLastError()
+        if previous_style == 0 and last_error:
+            LOGGER.debug("SetWindowLong failed while enabling resize: %s", last_error)
+            return False
+
+        if not user32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            wintypes.HWND(0),
+            0,
+            0,
+            0,
+            0,
+            WINDOW_FRAME_REFRESH_FLAGS,
+        ):
+            last_error = kernel32.GetLastError()
+            LOGGER.debug("SetWindowPos failed while refreshing resize frame: %s", last_error)
+            return False
+        return True
+    except Exception as exc:
+        LOGGER.debug("Unable to enable native resize frame: %s", exc)
+        return False
 
 
 @dataclass(slots=True)
@@ -246,6 +667,27 @@ def get_application_icon() -> QIcon:
     return QIcon(str(get_resource_path(APP_ICON_RESOURCE)))
 
 
+def register_application_fonts() -> tuple[str, ...]:
+    """Register optional system CJK fonts and keep UI font fallback deterministic."""
+    if not _REGISTERED_FONT_IDS:
+        font_paths: list[Path] = []
+        if sys.platform == "win32":
+            windows_dir = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            font_paths.extend(windows_dir / relative_path for relative_path in SYSTEM_CJK_FONT_RESOURCES)
+        for path in font_paths:
+            if not path.exists():
+                continue
+            font_id = QFontDatabase.addApplicationFont(str(path))
+            if font_id >= 0:
+                _REGISTERED_FONT_IDS.append(font_id)
+    families: list[str] = []
+    for font_id in _REGISTERED_FONT_IDS:
+        for family in QFontDatabase.applicationFontFamilies(font_id):
+            if family not in families:
+                families.append(family)
+    return tuple(families)
+
+
 def configure_application(app: QApplication) -> None:
     app.setApplicationName(APP_DISPLAY_NAME)
     app.setApplicationDisplayName(APP_DISPLAY_NAME)
@@ -253,6 +695,16 @@ def configure_application(app: QApplication) -> None:
     icon = get_application_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
+    families = register_application_fonts()
+    preferred_families = [
+        family
+        for family in ("Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI")
+        if family in families or family == "Segoe UI"
+    ]
+    app_font = QFont()
+    app_font.setFamilies(preferred_families)
+    app_font.setPointSize(10)
+    app.setFont(app_font)
 
 
 def sanitize_filename(name: str) -> str:
@@ -281,6 +733,54 @@ def normalize_startup_animation_ms(value: object) -> int:
         STARTUP_ANIMATION_MIN_MS,
         min(duration_ms, STARTUP_ANIMATION_NORMAL_MAX_MS),
     )
+
+
+def normalize_ui_scale(value: object) -> int:
+    try:
+        scale = int(value)
+    except (TypeError, ValueError):
+        return UI_SCALE_DEFAULT
+    scale = round(scale / UI_SCALE_STEP) * UI_SCALE_STEP
+    return max(UI_SCALE_MIN, min(scale, UI_SCALE_MAX))
+
+
+def normalize_ui_theme_mode(value: object) -> str:
+    mode = str(value).strip().lower() if value is not None else ""
+    return mode if mode in UI_THEME_MODES else UI_THEME_SYSTEM
+
+
+def read_windows_theme_mode(
+    value_reader: Callable[..., object] | None = None,
+) -> str:
+    """Return the Windows app theme, defaulting safely to light when unavailable."""
+    try:
+        if value_reader is not None:
+            try:
+                value = value_reader("AppsUseLightTheme")
+            except TypeError:
+                value = value_reader()
+        elif winreg is not None:
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                value, _value_type = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        else:
+            value = 1
+        return UI_THEME_LIGHT if int(value) != 0 else UI_THEME_DARK
+    except (OSError, TypeError, ValueError):
+        return UI_THEME_LIGHT
+
+
+def resolve_ui_theme_mode(
+    configured_mode: object,
+    system_mode: object | None = None,
+) -> str:
+    mode = normalize_ui_theme_mode(configured_mode)
+    if mode != UI_THEME_SYSTEM:
+        return mode
+    if system_mode is None:
+        return read_windows_theme_mode()
+    resolved = normalize_ui_theme_mode(system_mode)
+    return resolved if resolved in {UI_THEME_LIGHT, UI_THEME_DARK} else UI_THEME_LIGHT
 
 
 def random_startup_animation_ms(fast_mode: bool) -> int:
@@ -385,7 +885,11 @@ class ButtonFeedbackFilter(QObject):
     """Adds a short release highlight to every button, including dialog buttons."""
 
     def eventFilter(self, watched, event) -> bool:
-        if isinstance(watched, QPushButton) and watched.isEnabled():
+        try:
+            button_is_enabled = isinstance(watched, QPushButton) and watched.isEnabled()
+        except RuntimeError:
+            return False
+        if button_is_enabled:
             event_type = event.type()
             mouse_release = event_type == QEvent.MouseButtonRelease
             keyboard_release = event_type == QEvent.KeyRelease and event.key() in {
@@ -421,6 +925,226 @@ class ButtonFeedbackFilter(QObject):
             self._refresh_style(button)
         except RuntimeError:
             pass
+
+
+class FlowLayout(QLayout):
+    """A compact wrapping layout for action groups in narrow windows."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        horizontal_spacing: int = 6,
+        vertical_spacing: int = 6,
+    ) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._horizontal_spacing = horizontal_spacing
+        self._vertical_spacing = vertical_spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientations:
+        return Qt.Orientations()
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        if not self._items:
+            return self.minimumSize()
+        margins = self.contentsMargins()
+        width = sum(item.sizeHint().width() for item in self._items)
+        width += self._horizontal_spacing * (len(self._items) - 1)
+        height = max(item.sizeHint().height() for item in self._items)
+        return QSize(
+            width + margins.left() + margins.right(),
+            height + margins.top() + margins.bottom(),
+        )
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return size + QSize(
+            margins.left() + margins.right(),
+            margins.top() + margins.bottom(),
+        )
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        effective = rect.adjusted(
+            margins.left(),
+            margins.top(),
+            -margins.right(),
+            -margins.bottom(),
+        )
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+        right = effective.right()
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width()
+            if line_height and next_x > right + 1:
+                x = effective.x()
+                y += line_height + self._vertical_spacing
+                next_x = x + hint.width()
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x + self._horizontal_spacing
+            line_height = max(line_height, hint.height())
+        return y + line_height - rect.y() + margins.bottom()
+
+
+class FlowWidget(QWidget):
+    """Widget wrapper that makes a height-for-width layout reliable in box layouts."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        horizontal_spacing: int = 6,
+        vertical_spacing: int = 6,
+    ) -> None:
+        super().__init__(parent)
+        self.flow_layout = FlowLayout(
+            self,
+            horizontal_spacing=horizontal_spacing,
+            vertical_spacing=vertical_spacing,
+        )
+        policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def addWidget(self, widget: QWidget) -> None:
+        self.flow_layout.addWidget(widget)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self.flow_layout.heightForWidth(max(1, width))
+
+    def sizeHint(self) -> QSize:
+        hint = self.flow_layout.sizeHint()
+        return QSize(hint.width(), self.heightForWidth(hint.width()))
+
+    def minimumSizeHint(self) -> QSize:
+        return self.flow_layout.minimumSize()
+
+    def resizeEvent(self, event) -> None:
+        required_height = self.heightForWidth(event.size().width())
+        if self.minimumHeight() != required_height:
+            self.setMinimumHeight(required_height)
+            self.updateGeometry()
+        super().resizeEvent(event)
+
+
+class ElidingLabel(QLabel):
+    """Single-line label that keeps its full value for tooltips and tests."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        self._full_text = ""
+        super().__init__("", parent)
+        self.setWordWrap(False)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text)
+        self.setToolTip(self._full_text)
+        self._update_elision()
+
+    def text(self) -> str:
+        return self._full_text
+
+    def displayed_text(self) -> str:
+        return super().text()
+
+    def _update_elision(self) -> None:
+        width = max(24, self.contentsRect().width())
+        super().setText(
+            self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, width)
+        )
+
+    def resizeEvent(self, event) -> None:
+        self._update_elision()
+        super().resizeEvent(event)
+
+
+class ResponsiveHeader(QWidget):
+    """Keep terminal information/actions inline until they truly overflow."""
+
+    def __init__(
+        self,
+        info_widget: QWidget,
+        actions_widget: QWidget,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.info_widget = info_widget
+        self.actions_widget = actions_widget
+        self._stacked = False
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(8)
+        self._grid.setVerticalSpacing(6)
+        self._grid.setColumnStretch(0, 1)
+        self._place_widgets(False)
+
+    @property
+    def is_stacked(self) -> bool:
+        return self._stacked
+
+    def _place_widgets(self, stacked: bool) -> None:
+        self._grid.removeWidget(self.info_widget)
+        self._grid.removeWidget(self.actions_widget)
+        self._stacked = stacked
+        if stacked:
+            self._grid.addWidget(self.info_widget, 0, 0)
+            self._grid.addWidget(self.actions_widget, 1, 0, Qt.AlignLeft)
+        else:
+            self._grid.addWidget(self.info_widget, 0, 0)
+            self._grid.addWidget(self.actions_widget, 0, 1, Qt.AlignRight)
+        self.updateGeometry()
+
+    def _required_inline_width(self) -> int:
+        info_width = min(max(self.info_widget.minimumSizeHint().width(), 280), 480)
+        return info_width + self.actions_widget.sizeHint().width() + 8
+
+    def minimumSizeHint(self) -> QSize:
+        info = self.info_widget.minimumSizeHint()
+        actions = self.actions_widget.minimumSizeHint()
+        return QSize(
+            max(info.width(), actions.width()),
+            info.height() + actions.height() + self._grid.verticalSpacing(),
+        )
+
+    def resizeEvent(self, event) -> None:
+        should_stack = event.size().width() < self._required_inline_width()
+        if should_stack != self._stacked:
+            self._place_widgets(should_stack)
+        super().resizeEvent(event)
 
 
 class BleController(QObject):
@@ -1214,26 +1938,23 @@ class CloudAccountDialog(QDialog):
         self.client = client
         self.setObjectName("appDialog")
         self.setWindowTitle("BLE 云端账户")
-        self.resize(500, 360)
+        self.resize(460, 300)
 
         layout = QVBoxLayout(self)
         self.status_label = QLabel()
         self.status_label.setObjectName("sectionLabel")
         layout.addWidget(self.status_label)
 
-        warning = QLabel(
-            "安全警告：当前服务器使用 HTTP，公网中的账号、密码和会话可能被窃听。"
-            "请勿在不可信网络登录，并尽快为服务器配置 HTTPS。"
+        self.warning_label = QLabel(
+            "安全警告：当前连接未启用 HTTPS，请勿在不可信网络中输入账号和密码。"
         )
-        warning.setWordWrap(True)
-        warning.setStyleSheet(
-            "color:#FBBF24;background:#2A1F0B;border:1px solid #7C5B15;"
-            "border-radius:8px;padding:8px;"
-        )
-        layout.addWidget(warning)
+        self.warning_label.setObjectName("warningLabel")
+        self.warning_label.setWordWrap(True)
+        self.warning_label.setVisible(client.uses_insecure_http)
+        layout.addWidget(self.warning_label)
 
-        form = QFormLayout()
-        self.server_input = QLineEdit(client.server_url)
+        self.login_form_widget = QWidget()
+        form = QFormLayout(self.login_form_widget)
         self.login_type_box = QComboBox()
         self.login_type_box.addItem("账号登录", "username")
         self.login_type_box.addItem("邮箱登录", "email")
@@ -1242,51 +1963,38 @@ class CloudAccountDialog(QDialog):
         self.password_input = QLineEdit()
         self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.password_input.setPlaceholderText("密码")
-        form.addRow("服务器", self.server_input)
         form.addRow("登录方式", self.login_type_box)
         form.addRow("账号/邮箱", self.identifier_input)
         form.addRow("密码", self.password_input)
-        layout.addLayout(form)
+        layout.addWidget(self.login_form_widget)
 
-        button_row = QHBoxLayout()
+        button_row = FlowWidget(horizontal_spacing=8, vertical_spacing=8)
         self.login_button = QPushButton("登录")
         self.login_button.setObjectName("accentButton")
         self.login_button.clicked.connect(self.login)
         self.logout_button = QPushButton("退出登录")
         self.logout_button.setObjectName("dangerButton")
         self.logout_button.clicked.connect(self.logout)
-        self.save_server_button = QPushButton("保存服务器地址")
-        self.save_server_button.setObjectName("secondaryButton")
-        self.save_server_button.clicked.connect(self.save_server)
-        close_button = QPushButton("关闭")
-        close_button.clicked.connect(self.accept)
+        self.close_button = QPushButton("关闭")
+        self.close_button.clicked.connect(self.accept)
         button_row.addWidget(self.login_button)
         button_row.addWidget(self.logout_button)
-        button_row.addWidget(self.save_server_button)
-        button_row.addStretch()
-        button_row.addWidget(close_button)
-        layout.addLayout(button_row)
+        button_row.addWidget(self.close_button)
+        layout.addWidget(button_row)
         self.refresh_status()
 
     def refresh_status(self) -> None:
-        if self.client.is_logged_in:
-            self.status_label.setText(f"已登录：{self.client.username}")
+        logged_in = self.client.is_logged_in
+        if logged_in:
+            self.status_label.setText(f"欢迎你 {self.client.username}")
         else:
-            self.status_label.setText("当前为离线模式（BLE与本地文件功能可正常使用）")
-        self.logout_button.setEnabled(self.client.is_logged_in)
-
-    def save_server(self) -> bool:
-        try:
-            self.client.set_server_url(self.server_input.text())
-        except (ValueError, CloudError) as exc:
-            QMessageBox.warning(self, "服务器设置", str(exc))
-            return False
-        QMessageBox.information(self, "服务器设置", "服务器地址已保存。")
-        return True
+            self.status_label.setText("当前未登录（BLE与本地文件功能可正常使用）")
+        self.login_form_widget.setVisible(not logged_in)
+        self.login_button.setVisible(not logged_in)
+        self.logout_button.setVisible(logged_in)
 
     def login(self) -> None:
         try:
-            self.client.set_server_url(self.server_input.text())
             self.client.login(
                 self.identifier_input.text().strip(),
                 self.password_input.text(),
@@ -1297,11 +2005,232 @@ class CloudAccountDialog(QDialog):
             return
         self.password_input.clear()
         self.refresh_status()
-        QMessageBox.information(self, "登录成功", f"欢迎，{self.client.username}。")
+        QMessageBox.information(self, "登录成功", f"欢迎你 {self.client.username}")
 
     def logout(self) -> None:
         self.client.logout()
         self.refresh_status()
+
+
+class UiSettingsDialog(QDialog):
+    def __init__(
+        self,
+        text_scale: int,
+        button_scale: int,
+        theme_mode: str,
+        on_preview: Callable[[int, int, str], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("appDialog")
+        self.setWindowTitle("界面设置")
+        self.resize(440, 290)
+        self._original = (text_scale, button_scale, normalize_ui_theme_mode(theme_mode))
+        self._on_preview = on_preview
+
+        layout = QVBoxLayout(self)
+        title = QLabel("界面显示")
+        title.setObjectName("sectionLabel")
+        hint = QLabel("调整主题、文字和按钮大小会实时预览；确认后写入全局设置。")
+        hint.setObjectName("subTitleLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        self.theme_box = QComboBox()
+        self.theme_box.addItem("跟随 Windows", UI_THEME_SYSTEM)
+        self.theme_box.addItem("浅色", UI_THEME_LIGHT)
+        self.theme_box.addItem("深色", UI_THEME_DARK)
+        theme_index = self.theme_box.findData(normalize_ui_theme_mode(theme_mode))
+        self.theme_box.setCurrentIndex(max(0, theme_index))
+        self.text_slider, self.text_value = self._create_scale_row(text_scale)
+        self.button_slider, self.button_value = self._create_scale_row(button_scale)
+        form.addRow("主题", self.theme_box)
+        form.addRow("文字大小", self._row_widget(self.text_slider, self.text_value))
+        form.addRow("按钮大小", self._row_widget(self.button_slider, self.button_value))
+        layout.addLayout(form)
+
+        reset_button = QPushButton("恢复默认")
+        reset_button.setObjectName("secondaryButton")
+        reset_button.clicked.connect(self.restore_defaults)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("确认")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        action_row = QHBoxLayout()
+        action_row.addWidget(reset_button)
+        action_row.addStretch()
+        action_row.addWidget(buttons)
+        layout.addLayout(action_row)
+
+        self.text_slider.valueChanged.connect(self._preview)
+        self.button_slider.valueChanged.connect(self._preview)
+        self.theme_box.currentIndexChanged.connect(self._preview)
+
+    @staticmethod
+    def _create_scale_row(value: int) -> tuple[QSlider, QLabel]:
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(UI_SCALE_MIN, UI_SCALE_MAX)
+        slider.setSingleStep(UI_SCALE_STEP)
+        slider.setPageStep(10)
+        slider.setTickInterval(10)
+        slider.setTickPosition(QSlider.TicksBelow)
+        slider.setValue(normalize_ui_scale(value))
+        value_label = QLabel(f"{slider.value()}%")
+        value_label.setMinimumWidth(48)
+        value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        return slider, value_label
+
+    @staticmethod
+    def _row_widget(slider: QSlider, value_label: QLabel) -> QWidget:
+        widget = QWidget()
+        row = QHBoxLayout(widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(slider, 1)
+        row.addWidget(value_label)
+        return widget
+
+    def values(self) -> tuple[int, int]:
+        return (
+            normalize_ui_scale(self.text_slider.value()),
+            normalize_ui_scale(self.button_slider.value()),
+        )
+
+    def theme_mode(self) -> str:
+        return normalize_ui_theme_mode(self.theme_box.currentData())
+
+    def restore_defaults(self) -> None:
+        self.text_slider.setValue(UI_SCALE_DEFAULT)
+        self.button_slider.setValue(UI_SCALE_DEFAULT)
+        index = self.theme_box.findData(UI_THEME_SYSTEM)
+        self.theme_box.setCurrentIndex(max(0, index))
+
+    def _preview(self, _value: int = 0) -> None:
+        text_scale, button_scale = self.values()
+        for slider, value in (
+            (self.text_slider, text_scale),
+            (self.button_slider, button_scale),
+        ):
+            if slider.value() != value:
+                slider.blockSignals(True)
+                slider.setValue(value)
+                slider.blockSignals(False)
+        self.text_value.setText(f"{text_scale}%")
+        self.button_value.setText(f"{button_scale}%")
+        self._on_preview(text_scale, button_scale, self.theme_mode())
+
+    def reject(self) -> None:
+        self._on_preview(*self._original)
+        super().reject()
+
+
+class AppTitleBar(QWidget):
+    def __init__(
+        self,
+        on_settings: Callable[[], None],
+        on_toggle_topmost: Callable[[bool], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("appTitleBar")
+        self._full_title = APP_DISPLAY_NAME
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 3, 4, 3)
+        layout.setSpacing(4)
+
+        self.icon_label = QLabel()
+        self.icon_label.setObjectName("titleBarIcon")
+        self.icon_label.setPixmap(get_application_icon().pixmap(18, 18))
+        self.title_label = QLabel(self._full_title)
+        self.title_label.setObjectName("titleBarTitle")
+        self.title_label.setMinimumWidth(40)
+        self.title_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+
+        self.settings_button = QPushButton("设置")
+        self.settings_button.setObjectName("titleBarAction")
+        self.settings_button.setProperty("compact", True)
+        self.settings_button.clicked.connect(on_settings)
+        self.topmost_button = QPushButton("置顶")
+        self.topmost_button.setObjectName("titleBarAction")
+        self.topmost_button.setProperty("compact", True)
+        self.topmost_button.setCheckable(True)
+        self.topmost_button.toggled.connect(on_toggle_topmost)
+
+        self.minimize_button = QPushButton("—")
+        self.minimize_button.setObjectName("windowControlButton")
+        self.minimize_button.setToolTip("最小化")
+        self.minimize_button.clicked.connect(lambda: self.window().showMinimized())
+        self.maximize_button = QPushButton("□")
+        self.maximize_button.setObjectName("windowControlButton")
+        self.maximize_button.setToolTip("最大化")
+        self.maximize_button.clicked.connect(self.toggle_maximized)
+        self.close_button = QPushButton("×")
+        self.close_button.setObjectName("closeWindowButton")
+        self.close_button.setToolTip("关闭")
+        self.close_button.clicked.connect(lambda: self.window().close())
+
+        layout.addWidget(self.icon_label)
+        layout.addWidget(self.title_label)
+        layout.addWidget(self.settings_button)
+        layout.addWidget(self.topmost_button)
+        layout.addStretch()
+        layout.addSpacing(4)
+        layout.addWidget(self.minimize_button)
+        layout.addWidget(self.maximize_button)
+        layout.addWidget(self.close_button)
+
+    def set_topmost(self, enabled: bool) -> None:
+        self.topmost_button.blockSignals(True)
+        self.topmost_button.setChecked(enabled)
+        self.topmost_button.setText("取消置顶" if enabled else "置顶")
+        self.topmost_button.blockSignals(False)
+
+    def set_maximized(self, maximized: bool) -> None:
+        self.maximize_button.setText("❐" if maximized else "□")
+        self.maximize_button.setToolTip("还原" if maximized else "最大化")
+
+    def toggle_maximized(self) -> None:
+        if self.window().isMaximized():
+            self.window().showNormal()
+        else:
+            self.window().showMaximized()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.title_label.setText(self._full_title)
+        if self.layout() is not None:
+            self.layout().activate()
+        available = max(40, self.title_label.width() - 6)
+        self.title_label.setText(
+            self.title_label.fontMetrics().elidedText(
+                self._full_title,
+                Qt.ElideRight,
+                available,
+            )
+        )
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and not isinstance(
+            self.childAt(event.position().toPoint()),
+            QPushButton,
+        ):
+            self.toggle_maximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and not isinstance(
+            self.childAt(event.position().toPoint()),
+            QPushButton,
+        ):
+            handle = self.window().windowHandle()
+            if handle is not None and handle.startSystemMove():
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
 
 class HomePage(QWidget):
@@ -1314,7 +2243,6 @@ class HomePage(QWidget):
         on_export_projects: Callable[[], None],
         on_cloud_import_projects: Callable[[], None],
         on_cloud_upload_projects: Callable[[], None],
-        on_toggle_topmost: Callable[[bool], None],
         on_hachi: Callable[[], None],
         on_edit_project: Callable[[str], None],
         on_delete_project: Callable[[str], None],
@@ -1325,25 +2253,27 @@ class HomePage(QWidget):
         self._on_open_project = on_open_project
         self._on_edit_project = on_edit_project
         self._on_delete_project = on_delete_project
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(32, 32, 32, 32)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        self.page_scroll = QScrollArea()
+        self.page_scroll.setObjectName("pageScroll")
+        self.page_scroll.setWidgetResizable(True)
+        self.page_scroll.setFrameShape(QFrame.NoFrame)
+        self.page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.content_widget = QWidget()
+        self.content_widget.setObjectName("pageRoot")
+        layout = QVBoxLayout(self.content_widget)
+        layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
+        self.page_scroll.setWidget(self.content_widget)
+        root_layout.addWidget(self.page_scroll)
 
-        title = QLabel(APP_DISPLAY_NAME)
-        title.setObjectName("titleLabel")
-        self.topmost_button = QPushButton("窗口置顶")
-        self.topmost_button.setObjectName("secondaryButton")
-        self.topmost_button.setCheckable(True)
-        self.topmost_button.toggled.connect(on_toggle_topmost)
+        self.title_label = ElidingLabel(APP_DISPLAY_NAME)
+        self.title_label.setObjectName("titleLabel")
 
         self.title_layout = QHBoxLayout()
-        self.title_layout.setSpacing(10)
-        icon_label = QLabel()
-        icon_label.setObjectName("appIconLabel")
-        icon_label.setPixmap(get_application_icon().pixmap(28, 28))
-        self.title_layout.addWidget(icon_label)
-        self.title_layout.addWidget(title)
-        self.title_layout.addWidget(self.topmost_button)
+        self.title_layout.setSpacing(0)
+        self.title_layout.addWidget(self.title_label, 1)
         self.title_layout.addStretch()
 
         subtitle = QLabel("选择项目后进入设备扫描与连接流程，可按名称或 MAC 规则筛选设备。")
@@ -1352,15 +2282,17 @@ class HomePage(QWidget):
         card = QFrame()
         card.setObjectName("card")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(24, 24, 24, 24)
-        card_layout.setSpacing(12)
+        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setSpacing(0)
 
         self.projects_layout = QVBoxLayout()
-        self.projects_layout.setSpacing(12)
+        self.projects_layout.setSpacing(0)
         card_layout.addLayout(self.projects_layout)
 
-        self.actions_layout = QHBoxLayout()
-        self.account_button = QPushButton("账户 / 服务器")
+        self.actions_widget = FlowWidget(horizontal_spacing=8, vertical_spacing=8)
+        self.actions_layout = self.actions_widget.flow_layout
+        self.actions_layout.setContentsMargins(8, 8, 8, 8)
+        self.account_button = QPushButton("登录 / 账户")
         self.account_button.setObjectName("secondaryButton")
         self.account_button.clicked.connect(on_account)
 
@@ -1395,8 +2327,7 @@ class HomePage(QWidget):
         self.actions_layout.addWidget(self.cloud_import_button)
         self.actions_layout.addWidget(self.cloud_upload_button)
         self.actions_layout.addWidget(self.hachi_button)
-        self.actions_layout.addStretch()
-        card_layout.addLayout(self.actions_layout)
+        card_layout.addWidget(self.actions_widget)
 
         self.hint = QLabel(f"项目配置文件: {projects_file}")
         self.hint.setObjectName("hintLabel")
@@ -1406,7 +2337,7 @@ class HomePage(QWidget):
 
         layout.addLayout(self.title_layout)
         layout.addWidget(subtitle)
-        layout.addSpacing(14)
+        layout.addSpacing(4)
         layout.addWidget(card)
         layout.addSpacing(4)
         layout.addWidget(self.account_status)
@@ -1415,21 +2346,17 @@ class HomePage(QWidget):
 
     def set_account_status(self, logged_in: bool, username: str = "") -> None:
         if logged_in:
-            self.account_status.setText(f"云端：已登录 {username}")
+            self.account_status.setText(f"欢迎你 {username}")
         else:
             self.account_status.setText("云端：离线模式（本地BLE功能不受影响）")
-
-    def set_topmost(self, enabled: bool) -> None:
-        self.topmost_button.blockSignals(True)
-        self.topmost_button.setChecked(enabled)
-        self.topmost_button.setText("取消置顶" if enabled else "窗口置顶")
-        self.topmost_button.blockSignals(False)
 
     def set_projects(self, projects: list[ProjectConfig]) -> None:
         while self.projects_layout.count():
             item = self.projects_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
         if not projects:
@@ -1442,14 +2369,14 @@ class HomePage(QWidget):
             row = QFrame()
             row.setObjectName("rowCard")
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(14, 14, 14, 14)
-            row_layout.setSpacing(12)
+            row_layout.setContentsMargins(12, 8, 8, 8)
+            row_layout.setSpacing(8)
 
             info_layout = QVBoxLayout()
             info_layout.setSpacing(4)
-            name_label = QLabel(f"项目 {project.name}")
+            name_label = ElidingLabel(f"项目 {project.name}")
             name_label.setObjectName("deviceNameLabel")
-            rule_label = QLabel(project.match_summary())
+            rule_label = ElidingLabel(project.match_summary())
             rule_label.setObjectName("rowHintLabel")
             info_layout.addWidget(name_label)
             info_layout.addWidget(rule_label)
@@ -1473,10 +2400,16 @@ class HomePage(QWidget):
                 lambda _checked=False, name=project.name: self._on_delete_project(name)
             )
 
+            action_widget = QWidget()
+            action_layout = QHBoxLayout(action_widget)
+            action_layout.setContentsMargins(0, 0, 0, 0)
+            action_layout.setSpacing(4)
+            action_layout.addWidget(enter_button)
+            action_layout.addWidget(edit_button)
+            action_layout.addWidget(delete_button)
+            action_widget.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
             row_layout.addLayout(info_layout, 1)
-            row_layout.addWidget(enter_button)
-            row_layout.addWidget(edit_button)
-            row_layout.addWidget(delete_button)
+            row_layout.addWidget(action_widget)
             self.projects_layout.addWidget(row)
 
 
@@ -1593,26 +2526,25 @@ class ScanPage(QWidget):
         self._busy_address: str | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 28, 28, 28)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
 
-        top_bar = QHBoxLayout()
+        navigation_row = QHBoxLayout()
+        navigation_row.setSpacing(10)
         back_button = QPushButton("返回首页")
         back_button.setObjectName("secondaryButton")
         back_button.clicked.connect(on_back)
 
-        self.title_label = QLabel("项目 DE26")
+        self.title_label = ElidingLabel("项目 DE26")
         self.title_label.setObjectName("sectionLabel")
 
         self.scan_button = QPushButton("扫描设备")
         self.scan_button.setObjectName("accentButton")
         self.scan_button.clicked.connect(on_scan)
 
-        top_bar.addWidget(back_button)
-        top_bar.addSpacing(10)
-        top_bar.addWidget(self.title_label)
-        top_bar.addStretch()
-        top_bar.addWidget(self.scan_button)
+        navigation_row.addWidget(back_button)
+        navigation_row.addWidget(self.title_label, 1)
+        navigation_row.addWidget(self.scan_button, 0, Qt.AlignRight)
 
         self.status_label = QLabel("点击“扫描设备”开始查找 TLG 开头的 DE26 设备。")
         self.status_label.setObjectName("subTitleLabel")
@@ -1645,7 +2577,7 @@ class ScanPage(QWidget):
         self.device_layout.setSpacing(12)
         self.scroll_area.setWidget(self.device_container)
 
-        layout.addLayout(top_bar)
+        layout.addLayout(navigation_row)
         layout.addWidget(self.status_label)
         layout.addLayout(filter_row)
         layout.addWidget(self.scroll_area, 1)
@@ -1720,6 +2652,8 @@ class ScanPage(QWidget):
             item = self.device_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
     def show_devices(self, devices: list[DeviceRecord]) -> None:
@@ -1761,17 +2695,17 @@ class ScanPage(QWidget):
             row.setObjectName("rowCard")
 
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(14, 14, 14, 14)
-            row_layout.setSpacing(12)
+            row_layout.setContentsMargins(12, 8, 8, 8)
+            row_layout.setSpacing(8)
 
             info_layout = QVBoxLayout()
             info_layout.setSpacing(4)
 
-            name_label = QLabel(device.name)
+            name_label = ElidingLabel(device.name)
             name_label.setObjectName("deviceNameLabel")
             connection_text = "已连接" if device.address == self._connected_address else "未连接"
             pairing_text = "已配对" if device.paired else "未配对"
-            meta_label = QLabel(
+            meta_label = ElidingLabel(
                 f"地址: {device.address}    RSSI: {device.rssi}    "
                 f"状态: {connection_text}    配对: {pairing_text}"
             )
@@ -1814,9 +2748,12 @@ class ScanPage(QWidget):
                 )
             connect_button.setEnabled(self._busy_action is None and not connected)
 
-            row_layout.addLayout(info_layout, 1)
-            row_layout.addWidget(pairing_button)
-            row_layout.addWidget(connect_button)
+            action_widget = QWidget()
+            action_layout = QHBoxLayout(action_widget)
+            action_layout.setContentsMargins(0, 0, 0, 0)
+            action_layout.setSpacing(4)
+            action_layout.addWidget(pairing_button)
+            action_layout.addWidget(connect_button)
             if enterable:
                 enter_button = QPushButton("进入")
                 enter_button.setObjectName("accentButton")
@@ -1825,14 +2762,19 @@ class ScanPage(QWidget):
                 )
                 enter_button.setEnabled(self._busy_action is None)
 
-                row_layout.addWidget(enter_button)
+                action_layout.addWidget(enter_button)
             if connected:
                 disconnect_button = QPushButton("断开连接")
                 disconnect_button.setObjectName("secondaryButton")
                 disconnect_button.clicked.connect(self._on_disconnect)
                 disconnect_button.setEnabled(self._busy_action is None)
 
-                row_layout.addWidget(disconnect_button)
+                action_layout.addWidget(disconnect_button)
+
+            action_widget.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+
+            row_layout.addLayout(info_layout, 1)
+            row_layout.addWidget(action_widget)
 
             self.device_layout.addWidget(row)
 
@@ -1865,6 +2807,19 @@ class IntervalLineEdit(QLineEdit):
         event.accept()
 
 
+def compact_mode_selector_width(combo: QComboBox, text_scale: int) -> int:
+    """Return the width of the widest mode label without an empty arrow gutter."""
+    factor = normalize_ui_scale(text_scale) / 100
+    widest_label = max(
+        (
+            combo.fontMetrics().horizontalAdvance(combo.itemText(index))
+            for index in range(combo.count())
+        ),
+        default=0,
+    )
+    return max(round(48 * factor), widest_label + round(16 * factor))
+
+
 class CommandRow(QFrame):
     QT_TIMER_MAX_MS = 2_000_000_000
 
@@ -1893,57 +2848,105 @@ class CommandRow(QFrame):
 
         command_line = QHBoxLayout()
         command_line.setSpacing(4)
+        self.command_line = command_line
 
         self.mode_box = QComboBox()
         self.mode_box.addItems(SEND_MODES)
         self.mode_box.setProperty("compact", True)
         self.mode_box.setProperty("modeSelector", True)
-        self.mode_box.setFixedWidth(54)
-        self.mode_box.setFixedHeight(28)
+        self.mode_box.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.mode_box.setCurrentText("字符串")
 
         self.content_input = QLineEdit()
         self.content_input.setObjectName("commandInput")
         self.content_input.setPlaceholderText("命令内容")
         self.content_input.setProperty("compact", True)
-        self.content_input.setFixedHeight(28)
+        self.content_input.setMinimumWidth(80)
 
         self.interval_spin = IntervalLineEdit(1000)
         self.interval_spin.setProperty("compact", True)
-        self.interval_spin.setFixedWidth(88)
-        self.interval_spin.setFixedHeight(28)
+        self.interval_spin.setMinimumWidth(72)
         self.interval_spin.editingFinished.connect(self._normalize_interval)
 
         self.send_button = QPushButton("哈气")
         self.send_button.setObjectName("accentButton")
         self.send_button.setProperty("compact", True)
-        self.send_button.setFixedSize(50, 28)
         self.send_button.clicked.connect(self._handle_send)
 
         self.timer_button = QPushButton("定时")
         self.timer_button.setObjectName("secondaryButton")
         self.timer_button.setProperty("compact", True)
-        self.timer_button.setFixedSize(58, 28)
         self.timer_button.clicked.connect(self._toggle_timer)
 
         self.delete_button = QPushButton("删除")
         self.delete_button.setObjectName("dangerButton")
         self.delete_button.setProperty("compact", True)
-        self.delete_button.setFixedSize(50, 28)
         self.delete_button.clicked.connect(lambda: self._on_remove(self))
 
         command_line.addWidget(self.mode_box)
-        command_line.addWidget(self.content_input, 1)
+        command_line.addWidget(self.content_input)
         command_line.addWidget(self.interval_spin)
         command_line.addWidget(self.send_button)
         command_line.addWidget(self.timer_button)
         command_line.addWidget(self.delete_button)
+        command_line.addStretch()
 
         layout.addLayout(command_line)
+        self.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
 
         if isinstance(config, CommandConfig):
             self.load_config(config)
         self.set_connected(False)
+        self.apply_ui_scale(UI_SCALE_DEFAULT, UI_SCALE_DEFAULT)
+
+    def apply_ui_scale(self, text_scale: int, button_scale: int) -> None:
+        del button_scale  # Button width follows QSS padding; data fields follow text scale.
+        factor = normalize_ui_scale(text_scale) / 100
+        self.mode_box.setFixedWidth(compact_mode_selector_width(self.mode_box, text_scale))
+        self.content_input.setFixedWidth(max(150, round(188 * factor)))
+        interval_digits = self.interval_spin.fontMetrics().horizontalAdvance("99999")
+        self.interval_spin.setFixedWidth(interval_digits + round(18 * factor))
+        self.refresh_minimum_width()
+
+    def refresh_minimum_width(self) -> int:
+        try:
+            layout = self.layout()
+        except RuntimeError:
+            return 0
+        if layout is None:
+            return 0
+        try:
+            margins = layout.contentsMargins()
+        except RuntimeError:
+            return 0
+        widgets = (
+            self.mode_box,
+            self.content_input,
+            self.interval_spin,
+            self.send_button,
+            self.timer_button,
+            self.delete_button,
+        )
+        try:
+            widths = [
+                max(
+                    widget.minimumWidth(),
+                    widget.minimumSizeHint().width(),
+                    widget.sizeHint().width(),
+                )
+                for widget in widgets
+            ]
+        except RuntimeError:
+            return 0
+        width = (
+            margins.left()
+            + margins.right()
+            + sum(widths)
+            + self.command_line.spacing() * (len(widgets) - 1)
+        )
+        self.setMinimumWidth(width)
+        self.updateGeometry()
+        return width
 
     def load_config(self, config: CommandConfig) -> None:
         if config.mode in SEND_MODES:
@@ -1970,7 +2973,6 @@ class CommandRow(QFrame):
         if self.timer.isActive():
             self.timer.stop()
         self.timer_button.setText("定时")
-        self.timer_button.setFixedWidth(58)
         self._timer_interval_ms = 0
         self._timer_remaining_ms = 0
         self._timer_chunk_ms = 0
@@ -1996,7 +2998,6 @@ class CommandRow(QFrame):
         self._timer_interval_ms = interval
         self._schedule_timer(interval)
         self.timer_button.setText("停止定时")
-        self.timer_button.setFixedWidth(68)
         self._set_timer_button_active(True)
 
     def _validated_interval(self) -> int:
@@ -2060,6 +3061,7 @@ class TerminalPage(QWidget):
         on_export_commands,
         on_cloud_import_commands,
         on_cloud_upload_commands,
+        on_share_logs=None,
     ) -> None:
         super().__init__()
         self.setObjectName("pageRoot")
@@ -2072,18 +3074,42 @@ class TerminalPage(QWidget):
         self._connected_address = ""
         self._connected_rssi = "--"
         self._paired_state = False
+        self._ui_text_scale = UI_SCALE_DEFAULT
+        self._ui_button_scale = UI_SCALE_DEFAULT
+        self._log_scroll_timer = QTimer(self)
+        self._log_scroll_timer.setSingleShot(True)
+        self._log_scroll_timer.timeout.connect(self._apply_log_scroll)
+        self._command_scroll_timer = QTimer(self)
+        self._command_scroll_timer.setSingleShot(True)
+        self._command_scroll_timer.timeout.connect(self._apply_command_scroll)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(10)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        self.page_scroll = QScrollArea()
+        self.page_scroll.setObjectName("pageScroll")
+        self.page_scroll.setWidgetResizable(True)
+        self.page_scroll.setFrameShape(QFrame.NoFrame)
+        self.page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.content_widget = QWidget()
+        self.content_widget.setObjectName("pageRoot")
+        layout = QVBoxLayout(self.content_widget)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(8)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.page_scroll.setWidget(self.content_widget)
+        root_layout.addWidget(self.page_scroll)
 
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(8)
+        self.top_bar = QVBoxLayout()
+        self.top_bar.setSpacing(6)
+        info_widget = QWidget()
+        info_row = QHBoxLayout(info_widget)
+        info_row.setContentsMargins(0, 0, 0, 0)
+        info_row.setSpacing(8)
         self.back_button = QPushButton("断开并返回")
         self.back_button.setObjectName("secondaryButton")
         self.back_button.clicked.connect(on_back)
 
-        self.device_label = QLabel("未连接设备")
+        self.device_label = ElidingLabel("未连接设备")
         self.device_label.setObjectName("sectionLabel")
 
         self.save_rx_checkbox = QCheckBox("保存收到日志")
@@ -2093,41 +3119,53 @@ class TerminalPage(QWidget):
         self.clear_log_button = QPushButton("清空缓存")
         self.clear_log_button.setObjectName("secondaryButton")
         self.clear_log_button.setProperty("compact", True)
-        self.clear_log_button.setFixedHeight(28)
         self.clear_log_button.clicked.connect(on_clear_log_cache)
+
+        self.share_log_button = QPushButton("分享日志")
+        self.share_log_button.setObjectName("secondaryButton")
+        self.share_log_button.setProperty("compact", True)
+        self.share_log_button.setToolTip(
+            "生成日志 TXT、复制为文件并在资源管理器中定位"
+        )
+        if on_share_logs is not None:
+            self.share_log_button.clicked.connect(on_share_logs)
+        self.share_log_button.setEnabled(False)
 
         self.reconnect_button = QPushButton("重连")
         self.reconnect_button.setObjectName("accentButton")
+        self.reconnect_button.setProperty("compact", True)
         self.reconnect_button.clicked.connect(on_reconnect)
 
         self.disconnect_button = QPushButton("断开")
         self.disconnect_button.setObjectName("secondaryButton")
         self.disconnect_button.setProperty("compact", True)
-        self.disconnect_button.setFixedHeight(28)
         self.disconnect_button.clicked.connect(on_disconnect)
 
         self.pair_button = QPushButton("配对")
         self.pair_button.setObjectName("secondaryButton")
         self.pair_button.setProperty("compact", True)
-        self.pair_button.setFixedHeight(28)
         self.pair_button.clicked.connect(on_pair)
 
         self.unpair_button = QPushButton("删除配对")
         self.unpair_button.setObjectName("dangerButton")
         self.unpair_button.setProperty("compact", True)
-        self.unpair_button.setFixedHeight(28)
         self.unpair_button.clicked.connect(on_unpair)
 
-        top_bar.addWidget(self.back_button)
-        top_bar.addSpacing(10)
-        top_bar.addWidget(self.device_label)
-        top_bar.addStretch()
-        top_bar.addWidget(self.clear_log_button)
-        top_bar.addWidget(self.save_rx_checkbox)
-        top_bar.addWidget(self.disconnect_button)
-        top_bar.addWidget(self.pair_button)
-        top_bar.addWidget(self.unpair_button)
-        top_bar.addWidget(self.reconnect_button)
+        info_row.addWidget(self.back_button)
+        info_row.addWidget(self.device_label, 1)
+        self.top_action_row = FlowWidget(horizontal_spacing=8, vertical_spacing=6)
+        self.top_action_row.addWidget(self.clear_log_button)
+        self.top_action_row.addWidget(self.save_rx_checkbox)
+        self.top_action_row.addWidget(self.share_log_button)
+        self.top_action_row.addWidget(self.disconnect_button)
+        self.top_action_row.addWidget(self.pair_button)
+        self.top_action_row.addWidget(self.unpair_button)
+        self.top_action_row.addWidget(self.reconnect_button)
+        self.top_action_row.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.log_action_row = self.top_action_row
+        self.connection_action_row = self.top_action_row
+        self.responsive_header = ResponsiveHeader(info_widget, self.top_action_row)
+        self.top_bar.addWidget(self.responsive_header)
 
         self.uuid_label = QLabel("")
         self.uuid_label.setObjectName("subTitleLabel")
@@ -2155,14 +3193,13 @@ class TerminalPage(QWidget):
         send_layout.setContentsMargins(14, 14, 14, 14)
         send_layout.setSpacing(8)
 
-        mode_row = QHBoxLayout()
-        mode_label = QLabel("发送模式")
-        mode_label.setObjectName("fieldLabel")
-
+        mode_row = FlowWidget(horizontal_spacing=8, vertical_spacing=6)
         self.mode_box = QComboBox()
         self.mode_box.addItems(SEND_MODES)
+        self.mode_box.setProperty("compact", True)
+        self.mode_box.setProperty("modeSelector", True)
+        self.mode_box.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.mode_box.setCurrentText("字符串")
-        self.mode_box.setFixedHeight(28)
         self.mode_box.setToolTip(r"字符串模式支持 \r \n \t \xAA 这类转义")
 
         self.show_timestamp_checkbox = QCheckBox("时间")
@@ -2179,14 +3216,11 @@ class TerminalPage(QWidget):
             checkbox.setChecked(True)
         self.auto_scroll_checkbox.toggled.connect(self._on_auto_scroll_toggled)
 
-        mode_row.addWidget(mode_label)
         mode_row.addWidget(self.mode_box)
-        mode_row.addSpacing(12)
         mode_row.addWidget(self.show_timestamp_checkbox)
         mode_row.addWidget(self.show_hex_checkbox)
         mode_row.addWidget(self.show_utf8_checkbox)
         mode_row.addWidget(self.auto_scroll_checkbox)
-        mode_row.addStretch()
 
         self.input_box = QTextEdit()
         self.input_box.setObjectName("inputBox")
@@ -2196,68 +3230,75 @@ class TerminalPage(QWidget):
         self.manual_send_button.setObjectName("accentButton")
         self.manual_send_button.clicked.connect(on_manual_send)
 
-        send_layout.addLayout(mode_row)
+        send_layout.addWidget(mode_row)
         send_layout.addWidget(self.input_box)
         send_layout.addWidget(self.manual_send_button, alignment=Qt.AlignRight)
 
         left_layout.addWidget(self.log_output, 1)
         left_layout.addWidget(send_card)
 
-        right_panel = QFrame()
-        right_panel.setObjectName("card")
-        right_layout = QVBoxLayout(right_panel)
+        self.right_panel = QFrame()
+        self.right_panel.setObjectName("card")
+        right_layout = QVBoxLayout(self.right_panel)
         right_layout.setContentsMargins(12, 12, 12, 12)
         right_layout.setSpacing(6)
 
-        command_title_row = QHBoxLayout()
-        command_title_row.setSpacing(4)
+        self.command_header_scroll = QScrollArea()
+        self.command_header_scroll.setObjectName("commandHeaderScroll")
+        self.command_header_scroll.setFrameShape(QFrame.NoFrame)
+        self.command_header_scroll.setWidgetResizable(True)
+        self.command_header_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.command_header_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.command_header_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.command_header_widget = QWidget()
+        command_title_layout = QHBoxLayout(self.command_header_widget)
+        command_title_layout.setContentsMargins(0, 0, 0, 0)
+        command_title_layout.setSpacing(4)
         command_title = QLabel("自定义命令")
         command_title.setObjectName("fieldLabel")
 
         self.add_button = QPushButton("新增")
         self.add_button.setObjectName("secondaryButton")
         self.add_button.setProperty("compact", True)
-        self.add_button.setFixedHeight(28)
         self.add_button.clicked.connect(self.handle_add_command_row)
 
         self.import_button = QPushButton("本地导入")
         self.import_button.setObjectName("secondaryButton")
         self.import_button.setProperty("compact", True)
-        self.import_button.setFixedHeight(28)
         self.import_button.clicked.connect(on_import_commands)
 
         self.export_button = QPushButton("本地导出")
         self.export_button.setObjectName("secondaryButton")
         self.export_button.setProperty("compact", True)
-        self.export_button.setFixedHeight(28)
         self.export_button.clicked.connect(on_export_commands)
 
         self.cloud_import_button = QPushButton("云端导入")
         self.cloud_import_button.setObjectName("secondaryButton")
         self.cloud_import_button.setProperty("compact", True)
-        self.cloud_import_button.setFixedHeight(28)
         self.cloud_import_button.clicked.connect(on_cloud_import_commands)
 
         self.cloud_upload_button = QPushButton("上传云端")
         self.cloud_upload_button.setObjectName("accentButton")
         self.cloud_upload_button.setProperty("compact", True)
-        self.cloud_upload_button.setFixedHeight(28)
         self.cloud_upload_button.clicked.connect(on_cloud_upload_commands)
 
-        command_title_row.addWidget(command_title)
-        command_title_row.addStretch()
-        command_title_row.addWidget(self.add_button)
-        command_title_row.addWidget(self.import_button)
-        command_title_row.addWidget(self.export_button)
-        command_title_row.addWidget(self.cloud_import_button)
-        command_title_row.addWidget(self.cloud_upload_button)
+        command_title_layout.addWidget(command_title)
+        command_title_layout.addStretch()
+        command_title_layout.addWidget(self.add_button)
+        command_title_layout.addWidget(self.import_button)
+        command_title_layout.addWidget(self.export_button)
+        command_title_layout.addWidget(self.cloud_import_button)
+        command_title_layout.addWidget(self.cloud_upload_button)
+        self.command_header_scroll.setWidget(self.command_header_widget)
 
         command_hint = QLabel(f"文件: {COMMANDS_FILE_NAME}")
         command_hint.setObjectName("hintLabel")
 
         self.command_scroll = QScrollArea()
-        self.command_scroll.setWidgetResizable(True)
+        self.command_scroll.setWidgetResizable(False)
         self.command_scroll.setObjectName("deviceScroll")
+        self.command_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.command_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
 
         self.command_container = QWidget()
         self.command_layout = QVBoxLayout(self.command_container)
@@ -2266,22 +3307,26 @@ class TerminalPage(QWidget):
         self.command_layout.addStretch()
         self.command_scroll.setWidget(self.command_container)
 
-        right_layout.addLayout(command_title_row)
+        right_layout.addWidget(self.command_header_scroll)
         right_layout.addWidget(command_hint)
         right_layout.addWidget(self.command_scroll, 1)
 
+        self.left_panel = left_panel
+        left_panel.setMinimumWidth(176)
+        self.right_panel.setMinimumWidth(260)
         self.splitter.addWidget(left_panel)
-        self.splitter.addWidget(right_panel)
-        self.splitter.setStretchFactor(0, 3)
-        self.splitter.setStretchFactor(1, 2)
-        self.splitter.setSizes([660, 360])
+        self.splitter.addWidget(self.right_panel)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([580, 580])
 
-        layout.addLayout(top_bar)
+        layout.addLayout(self.top_bar)
         layout.addWidget(self.uuid_label)
         layout.addWidget(self.status_label)
         layout.addWidget(self.splitter, 1)
 
         self.add_command_row()
+        self.set_ui_scale(self._ui_text_scale, self._ui_button_scale)
         self.set_pairing_state(False, has_device=False)
         self.set_connection_state(False, can_reconnect=False)
 
@@ -2310,6 +3355,13 @@ class TerminalPage(QWidget):
     def current_address(self) -> str:
         return self._connected_address
 
+    @property
+    def current_device_name(self) -> str:
+        return self._connected_name or "BLE设备"
+
+    def current_log_text(self) -> str:
+        return "\n".join(entry.message for entry in self._log_entries)
+
     def set_pairing_state(self, paired: bool, has_device: bool = True) -> None:
         self._paired_state = paired
         self.pair_button.setEnabled(has_device and not paired)
@@ -2333,6 +3385,7 @@ class TerminalPage(QWidget):
         entry = LogEntry(tag=tag, message=message, byte_len=len(f"{message}\n".encode("utf-8")))
         self._log_entries.append(entry)
         self._visible_log_bytes += entry.byte_len
+        self.share_log_button.setEnabled(True)
 
         trimmed = False
         while self._visible_log_bytes > MAX_VISIBLE_LOG_BYTES and len(self._log_entries) > 1:
@@ -2351,11 +3404,25 @@ class TerminalPage(QWidget):
         self._log_entries.clear()
         self._visible_log_bytes = 0
         self.log_output.clear()
+        self.share_log_button.setEnabled(False)
 
     def _render_log_entries(self) -> None:
+        current_cursor = self.log_output.textCursor()
+        anchor = current_cursor.anchor()
+        position = current_cursor.position()
+        scroll_value = self.log_output.verticalScrollBar().value()
         self.log_output.clear()
         for entry in self._log_entries:
             self._append_log_entry(entry)
+        document_end = max(0, self.log_output.document().characterCount() - 1)
+        restored_cursor = QTextCursor(self.log_output.document())
+        restored_cursor.setPosition(min(anchor, document_end))
+        restored_cursor.setPosition(
+            min(position, document_end),
+            QTextCursor.MoveMode.KeepAnchor,
+        )
+        self.log_output.setTextCursor(restored_cursor)
+        self.log_output.verticalScrollBar().setValue(scroll_value)
 
     def _on_auto_scroll_toggled(self, enabled: bool) -> None:
         if enabled:
@@ -2369,6 +3436,21 @@ class TerminalPage(QWidget):
         if self.log_output.document().characterCount() > 1:
             cursor.insertBlock()
 
+        window = self.window()
+        theme = getattr(window, "active_theme", lambda: LIGHT_THEME)()
+        if entry.tag == "tx":
+            base_color = theme.log_tx
+            utf8_color = theme.log_tx_utf8
+        elif entry.tag == "rx":
+            base_color = theme.log_rx
+            utf8_color = theme.log_rx_utf8
+        elif entry.tag == "err":
+            base_color = theme.log_error
+            utf8_color = theme.log_error
+        else:
+            base_color = theme.log_text
+            utf8_color = theme.log_text
+
         spans: list[tuple[int, int, str, bool]] = []
         timestamp_match = LOG_TIMESTAMP_PATTERN.match(entry.message)
         if timestamp_match is not None:
@@ -2376,7 +3458,7 @@ class TerminalPage(QWidget):
                 (
                     timestamp_match.start(),
                     timestamp_match.end(),
-                    LOG_TIMESTAMP_COLOR,
+                    theme.log_timestamp,
                     True,
                 )
             )
@@ -2388,17 +3470,30 @@ class TerminalPage(QWidget):
                 (
                     separator_match.start(),
                     separator_match.end(),
-                    LOG_SEPARATOR_COLOR,
+                    theme.log_separator,
                     True,
                 )
             )
+        if entry.tag in {"tx", "rx"}:
+            utf8_start = entry.message.find("UTF8:")
+            if utf8_start >= 0:
+                spans.append(
+                    (
+                        utf8_start,
+                        len(entry.message),
+                        utf8_color,
+                        False,
+                    )
+                )
 
         position = 0
         for start, end, color, bold in sorted(spans):
-            self._insert_log_text(cursor, entry.message[position:start], LOG_TEXT_COLOR)
+            if start < position:
+                continue
+            self._insert_log_text(cursor, entry.message[position:start], base_color)
             self._insert_log_text(cursor, entry.message[start:end], color, bold)
             position = end
-        self._insert_log_text(cursor, entry.message[position:], LOG_TEXT_COLOR)
+        self._insert_log_text(cursor, entry.message[position:], base_color)
 
     @staticmethod
     def _insert_log_text(
@@ -2416,20 +3511,81 @@ class TerminalPage(QWidget):
         cursor.insertText(text, text_format)
 
     def _scroll_log_to_bottom(self) -> None:
-        QTimer.singleShot(
-            0,
-            lambda: self.log_output.verticalScrollBar().setValue(
-                self.log_output.verticalScrollBar().maximum()
-            ),
-        )
+        self._log_scroll_timer.start(0)
+
+    def _apply_log_scroll(self) -> None:
+        scroll_bar = self.log_output.verticalScrollBar()
+        scroll_bar.setValue(scroll_bar.maximum())
 
     def _scroll_commands_to_bottom(self) -> None:
-        QTimer.singleShot(
-            0,
-            lambda: self.command_scroll.verticalScrollBar().setValue(
-                self.command_scroll.verticalScrollBar().maximum()
-            ),
+        self._command_scroll_timer.start(0)
+
+    def _apply_command_scroll(self) -> None:
+        try:
+            scroll_bar = self.command_scroll.verticalScrollBar()
+            scroll_bar.setValue(scroll_bar.maximum())
+        except RuntimeError:
+            return
+
+    def refresh_command_geometry(self) -> None:
+        try:
+            rows = list(self.command_rows)
+            viewport = self.command_scroll.viewport()
+        except RuntimeError:
+            return
+        row_widths = []
+        for row in rows:
+            try:
+                width = row.refresh_minimum_width()
+            except RuntimeError:
+                continue
+            if width > 0:
+                row_widths.append(width)
+        row_height = 0
+        if row_widths:
+            self.command_container.setMinimumWidth(max(row_widths))
+        for row in rows:
+            try:
+                row_height += row.sizeHint().height()
+            except RuntimeError:
+                continue
+        row_height += max(0, len(rows) - 1) * self.command_layout.spacing()
+        row_height += 12
+        self.command_container.resize(
+            max(self.command_container.minimumWidth(), viewport.width()),
+            max(row_height, viewport.height()),
         )
+
+        header_layout = self.command_header_widget.layout()
+        header_width = 0
+        header_height = 0
+        if header_layout is not None:
+            margins = header_layout.contentsMargins()
+            header_width = margins.left() + margins.right()
+            visible_items = 0
+            for index in range(header_layout.count()):
+                item = header_layout.itemAt(index)
+                widget = item.widget()
+                if widget is None:
+                    continue
+                hint = widget.sizeHint()
+                header_width += hint.width()
+                header_height = max(header_height, hint.height())
+                visible_items += 1
+            header_width += max(0, visible_items - 1) * header_layout.spacing()
+        self.command_header_widget.setMinimumWidth(header_width)
+        scroll_height = self.command_header_scroll.horizontalScrollBar().sizeHint().height()
+        self.command_header_scroll.setFixedHeight(max(32, header_height + scroll_height + 4))
+
+    def set_ui_scale(self, text_scale: int, button_scale: int) -> None:
+        self._ui_text_scale = normalize_ui_scale(text_scale)
+        self._ui_button_scale = normalize_ui_scale(button_scale)
+        self.mode_box.setFixedWidth(
+            compact_mode_selector_width(self.mode_box, self._ui_text_scale)
+        )
+        for row in self.command_rows:
+            row.apply_ui_scale(self._ui_text_scale, self._ui_button_scale)
+        self.refresh_command_geometry()
 
     def get_input(self) -> str:
         return self.input_box.toPlainText()
@@ -2463,6 +3619,7 @@ class TerminalPage(QWidget):
             return
         for config in configs:
             self.add_command_row(config)
+        self.refresh_command_geometry()
 
     def clear_command_rows(self) -> None:
         existing_rows = list(self.command_rows)
@@ -2477,9 +3634,11 @@ class TerminalPage(QWidget):
 
     def add_command_row(self, config: CommandConfig | None = None) -> None:
         row = CommandRow(self._dispatch_payload, self.remove_command_row, config)
+        row.apply_ui_scale(self._ui_text_scale, self._ui_button_scale)
         row.set_connected(self._connected_state)
         self.command_rows.append(row)
         self.command_layout.insertWidget(self.command_layout.count() - 1, row)
+        self.refresh_command_geometry()
         self._scroll_commands_to_bottom()
 
     def remove_command_row(self, row: CommandRow) -> None:
@@ -2490,12 +3649,21 @@ class TerminalPage(QWidget):
         row.deleteLater()
         if not self.command_rows:
             self.add_command_row()
+        else:
+            self.refresh_command_geometry()
 
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
+        )
         self.setWindowTitle(APP_DISPLAY_NAME)
+        self.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         self.resize(1180, 780)
         self._closing = False
         self._button_feedback_filter = ButtonFeedbackFilter(self)
@@ -2504,6 +3672,7 @@ class MainWindow(QMainWindow):
             configure_application(app)
             self.setWindowIcon(app.windowIcon())
             app.installEventFilter(self._button_feedback_filter)
+            app.installEventFilter(self)
         else:
             self.setWindowIcon(get_application_icon())
         self._projects: list[ProjectConfig] = []
@@ -2516,6 +3685,10 @@ class MainWindow(QMainWindow):
         self._startup_animation_ms = STARTUP_ANIMATION_DEFAULT_MS
         self._always_on_top = False
         self._auto_scroll_logs = True
+        self._ui_text_scale = UI_SCALE_DEFAULT
+        self._ui_button_scale = UI_SCALE_DEFAULT
+        self._ui_theme_mode = UI_THEME_SYSTEM
+        self._resolved_theme = resolve_ui_theme_mode(self._ui_theme_mode)
         self._startup_animation_started = False
         self._clear_logs_on_next_connect = True
         self._stay_on_scan_after_connect_address: str | None = None
@@ -2550,8 +3723,19 @@ class MainWindow(QMainWindow):
         self.controller.error_occurred.connect(self.on_ble_error)
         self.controller.status_changed.connect(self.on_ble_status)
 
+        self.window_root = QWidget()
+        self.window_root.setObjectName("windowRoot")
+        window_layout = QVBoxLayout(self.window_root)
+        window_layout.setContentsMargins(0, 0, 0, 0)
+        window_layout.setSpacing(0)
+        self.title_bar = AppTitleBar(
+            self.configure_ui_settings,
+            self.toggle_always_on_top,
+        )
         self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
+        window_layout.addWidget(self.title_bar)
+        window_layout.addWidget(self.stack, 1)
+        self.setCentralWidget(self.window_root)
 
         self.startup_page = StartupVideoPage(
             get_resource_path(STARTUP_VIDEO_SHORT_RESOURCE),
@@ -2566,7 +3750,6 @@ class MainWindow(QMainWindow):
             self.export_projects,
             self.cloud_import_projects,
             self.cloud_upload_projects,
-            self.toggle_always_on_top,
             self.configure_startup_animation,
             self.edit_project,
             self.delete_project,
@@ -2595,6 +3778,7 @@ class MainWindow(QMainWindow):
             self.export_commands,
             self.cloud_import_commands,
             self.cloud_upload_commands,
+            self.copy_and_reveal_logs,
         )
         self.terminal_page.auto_scroll_checkbox.setChecked(self._auto_scroll_logs)
         self.terminal_page.auto_scroll_checkbox.toggled.connect(
@@ -2616,7 +3800,7 @@ class MainWindow(QMainWindow):
         self.home_page.set_projects(self._projects)
         self._update_cloud_status()
         self._load_initial_project_commands()
-        self.home_page.set_topmost(self._always_on_top)
+        self.title_bar.set_topmost(self._always_on_top)
         if self._always_on_top:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.show_home()
@@ -2628,8 +3812,168 @@ class MainWindow(QMainWindow):
     def _with_time(text: str) -> str:
         return f"[{current_time_text()}] {text}"
 
+    def configure_ui_settings(self) -> None:
+        dialog = UiSettingsDialog(
+            self._ui_text_scale,
+            self._ui_button_scale,
+            self._ui_theme_mode,
+            self._preview_ui_scale,
+            self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self._ui_text_scale, self._ui_button_scale = dialog.values()
+        self._ui_theme_mode = dialog.theme_mode()
+        self._resolved_theme = resolve_ui_theme_mode(self._ui_theme_mode)
+        self.apply_styles()
+        self.save_project_configs(show_feedback=False)
+
+    def _preview_ui_scale(
+        self,
+        text_scale: int,
+        button_scale: int,
+        theme_mode: str | None = None,
+    ) -> None:
+        self._ui_text_scale = normalize_ui_scale(text_scale)
+        self._ui_button_scale = normalize_ui_scale(button_scale)
+        if theme_mode is not None:
+            self._ui_theme_mode = normalize_ui_theme_mode(theme_mode)
+        self._resolved_theme = resolve_ui_theme_mode(self._ui_theme_mode)
+        self.apply_styles()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "title_bar"):
+            self.title_bar.set_maximized(self.isMaximized())
+            QTimer.singleShot(0, self._apply_windows_resizable_frame)
+        theme_events = {
+            QEvent.Type.ApplicationPaletteChange,
+            QEvent.Type.PaletteChange,
+        }
+        if hasattr(QEvent.Type, "ThemeChange"):
+            theme_events.add(QEvent.Type.ThemeChange)
+        if (
+            event.type() in theme_events
+            and getattr(self, "_ui_theme_mode", UI_THEME_SYSTEM) == UI_THEME_SYSTEM
+        ):
+            self._handle_system_theme_changed()
+
+    def _handle_system_theme_changed(self) -> None:
+        resolved = resolve_ui_theme_mode(self._ui_theme_mode)
+        if resolved != self._resolved_theme:
+            self._resolved_theme = resolved
+            self.apply_styles()
+
+    def _is_resize_enabled(self) -> bool:
+        return not self.isMaximized() and not self.isFullScreen()
+
+    def _apply_windows_resizable_frame(self) -> None:
+        apply_windows_resizable_style(int(self.winId()))
+
+    def _hit_test_resize_at_global(self, global_point: QPoint) -> int | None:
+        local_point = self.mapFromGlobal(global_point)
+        return resize_hit_test(
+            local_point,
+            self.width(),
+            self.height(),
+            RESIZE_BORDER_PX,
+            self._is_resize_enabled(),
+        )
+
+    def eventFilter(self, watched, event) -> bool:
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and self._is_resize_enabled()
+            and hasattr(event, "button")
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            if not isinstance(watched, QWidget):
+                return super().eventFilter(watched, event)
+            try:
+                watched_window = watched.window()
+            except RuntimeError:
+                watched_window = None
+            if watched_window is self:
+                if hasattr(event, "position"):
+                    local_point = watched.mapTo(self, event.position().toPoint())
+                    hit_code = resize_hit_test(
+                        local_point,
+                        self.width(),
+                        self.height(),
+                        RESIZE_BORDER_PX,
+                        self._is_resize_enabled(),
+                    )
+                elif hasattr(event, "globalPosition"):
+                    hit_code = self._hit_test_resize_at_global(
+                        event.globalPosition().toPoint()
+                    )
+                else:
+                    hit_code = self._hit_test_resize_at_global(event.globalPos())
+                edges = resize_edges_for_hit(hit_code)
+                handle = self.windowHandle()
+                if hit_code is not None and handle is not None and handle.startSystemResize(edges):
+                    event.accept()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def nativeEvent(self, event_type, message):
+        if isinstance(event_type, str):
+            event_type_key = event_type.encode()
+        else:
+            try:
+                event_type_key = bytes(event_type)
+            except (TypeError, ValueError):
+                event_type_key = b""
+        if sys.platform == "win32" and event_type_key in {
+            b"windows_generic_MSG",
+            b"windows_dispatcher_MSG",
+        }:
+            msg = wintypes.MSG.from_address(int(message))
+            if (
+                msg.message == 0x001A  # WM_SETTINGCHANGE
+                and self._ui_theme_mode == UI_THEME_SYSTEM
+            ):
+                QTimer.singleShot(0, self._handle_system_theme_changed)
+            if msg.message == 0x0084:  # WM_NCHITTEST
+                native_point = native_screen_point_from_lparam(int(msg.lParam))
+                native_geometry = get_win32_window_geometry(
+                    int(msg.hWnd or int(self.winId()))
+                )
+                if native_geometry is not None:
+                    window_origin, window_width, window_height, dpi = native_geometry
+                    resize_hit = native_resize_hit_test(
+                        native_point,
+                        window_origin,
+                        window_width,
+                        window_height,
+                        dpi,
+                        self._is_resize_enabled(),
+                    )
+                    if resize_hit is not None:
+                        return True, resize_hit
+
+                # Qt global coordinates are device-independent; never build
+                # them from the native lParam on a mixed-DPI desktop.
+                global_point = QCursor.pos()
+                maximize_origin = self.title_bar.maximize_button.mapToGlobal(QPoint())
+                maximize_rect = QRect(
+                    maximize_origin,
+                    self.title_bar.maximize_button.size(),
+                )
+                if maximize_rect.contains(global_point):
+                    return True, HTMAXBUTTON  # Enables Windows 11 Snap Layouts.
+
+                title_origin = self.title_bar.mapToGlobal(QPoint())
+                title_rect = QRect(title_origin, self.title_bar.size())
+                if title_rect.contains(global_point):
+                    child = QApplication.widgetAt(global_point)
+                    if not isinstance(child, QPushButton):
+                        return True, HTCAPTION
+        return super().nativeEvent(event_type, message)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._apply_windows_resizable_frame()
         if self._startup_animation_started:
             return
         self._startup_animation_started = True
@@ -3227,6 +4571,16 @@ class MainWindow(QMainWindow):
                     self._auto_scroll_logs = bool(
                         settings.get(AUTO_SCROLL_LOG_SETTING_KEY, True)
                     )
+                    self._ui_text_scale = normalize_ui_scale(
+                        settings.get(UI_TEXT_SCALE_SETTING_KEY, UI_SCALE_DEFAULT)
+                    )
+                    self._ui_button_scale = normalize_ui_scale(
+                        settings.get(UI_BUTTON_SCALE_SETTING_KEY, UI_SCALE_DEFAULT)
+                    )
+                    self._ui_theme_mode = normalize_ui_theme_mode(
+                        settings.get(UI_THEME_MODE_SETTING_KEY, UI_THEME_SYSTEM)
+                    )
+                    self._resolved_theme = resolve_ui_theme_mode(self._ui_theme_mode)
             raw_projects = raw_data.get("projects", raw_data) if isinstance(raw_data, dict) else raw_data
             if not isinstance(raw_projects, list):
                 raise ValueError("项目配置文件格式应为列表或包含 projects 列表的对象。")
@@ -3287,6 +4641,9 @@ class MainWindow(QMainWindow):
                 STARTUP_ANIMATION_FAST_SETTING_KEY: self._startup_animation_fast,
                 "always_on_top": self._always_on_top,
                 AUTO_SCROLL_LOG_SETTING_KEY: self._auto_scroll_logs,
+                UI_TEXT_SCALE_SETTING_KEY: self._ui_text_scale,
+                UI_BUTTON_SCALE_SETTING_KEY: self._ui_button_scale,
+                UI_THEME_MODE_SETTING_KEY: self._ui_theme_mode,
             },
         }
         self.projects_path.write_text(
@@ -3363,10 +4720,15 @@ class MainWindow(QMainWindow):
 
     def toggle_always_on_top(self, enabled: bool) -> None:
         self._always_on_top = enabled
+        was_maximized = self.isMaximized()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
-        self.home_page.set_topmost(enabled)
+        self.title_bar.set_topmost(enabled)
         self.save_project_configs(show_feedback=False)
-        self.show()
+        if was_maximized:
+            self.showMaximized()
+        else:
+            self.show()
+        QTimer.singleShot(0, self._apply_windows_resizable_frame)
 
     def on_auto_scroll_logs_changed(self, enabled: bool) -> None:
         self._auto_scroll_logs = enabled
@@ -3466,24 +4828,32 @@ class MainWindow(QMainWindow):
         self.save_project_configs(show_feedback=False)
         self._refresh_projects_home()
 
+    def active_theme(self) -> ThemeTokens:
+        self._resolved_theme = resolve_ui_theme_mode(self._ui_theme_mode)
+        return DESKTOP_THEMES.get(self._resolved_theme, LIGHT_THEME)
+
     def apply_styles(self) -> None:
-        self.setStyleSheet(
+        theme = self.active_theme()
+        sans_family = '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI"'
+        mono_family = '"Cascadia Mono", Consolas, "Microsoft YaHei UI"'
+        base_style = (
             """
             QWidget {
                 background: transparent;
-                color: #F4F7FB;
-                font-family: "Microsoft YaHei UI";
+                color: {theme.text};
+                font-family: {sans_family};
                 font-size: 14px;
-                selection-background-color: #6555D9;
-                selection-color: #FFFFFF;
+                selection-background-color: {theme.selection_bg};
+                selection-color: {theme.selection_text};
             }
             QMainWindow,
             QStackedWidget,
+            QWidget#windowRoot,
             QWidget#pageRoot,
             QDialog,
             QMessageBox,
             QInputDialog {
-                background: #070B14;
+                background: {theme.canvas};
             }
             QWidget#startupVideoPage,
             QVideoWidget#startupVideo {
@@ -3494,189 +4864,195 @@ class MainWindow(QMainWindow):
                 background: transparent;
             }
             QFrame#card {
-                background: #0D1422;
-                border: 1px solid #1E2A40;
-                border-radius: 16px;
-            }
-            QFrame#rowCard {
-                background: #111B2E;
-                border: 1px solid #22304A;
-                border-radius: 12px;
-            }
-            QFrame#rowCard:hover {
-                background: #16233A;
-                border-color: #344664;
-            }
-            QFrame#commandRow {
-                background: #0A1120;
-                border: 1px solid #1E2A40;
+                background: {theme.surface_1};
+                border: 1px solid {theme.border};
                 border-radius: 9px;
             }
+            QFrame#rowCard {
+                background: {theme.surface_1};
+                border: none;
+                border-bottom: 1px solid {theme.border};
+                border-radius: 0px;
+            }
+            QFrame#rowCard:hover {
+                background: {theme.surface_1};
+            }
+            QFrame#commandRow {
+                background: {theme.surface_1};
+                border: 1px solid {theme.border};
+                border-radius: 8px;
+            }
             QFrame#commandRow:hover {
-                background: #0D1628;
-                border-color: #344664;
+                background: {theme.surface_1};
+                border-color: {theme.border_strong};
             }
             QLabel#titleLabel {
-                color: #F8FAFF;
-                font-size: 29px;
-                font-weight: 700;
-                letter-spacing: 1px;
+                color: {theme.text};
+                font-size: 20px;
+                font-weight: 400;
+                letter-spacing: 0px;
             }
             QLabel#sectionLabel {
-                color: #F4F7FB;
-                font-size: 19px;
-                font-weight: 700;
+                color: {theme.text};
+                font-size: 18px;
+                font-weight: 600;
+            }
+            QLabel#warningLabel {
+                color: {theme.text};
+                background: {theme.surface_1};
+                border-left: 3px solid {theme.warning};
+                padding: 8px;
             }
             QLabel#subTitleLabel {
-                color: #9AA8BC;
+                color: {theme.text_muted};
                 font-size: 13px;
             }
             QLabel#hintLabel {
-                color: #718096;
+                color: {theme.text_subtle};
                 font-size: 12px;
             }
             QLabel#deviceNameLabel {
-                color: #F4F7FB;
+                color: {theme.text};
                 font-size: 15px;
-                font-weight: 700;
+                font-weight: 600;
             }
             QLabel#rowHintLabel {
-                color: #93A4BA;
+                color: {theme.text_muted};
                 font-size: 12px;
             }
             QLabel#fieldLabel {
-                color: #DCE5F2;
+                color: {theme.text};
                 font-size: 14px;
-                font-weight: 700;
-            }
-            QPushButton {
-                min-height: 20px;
-                background: #151F33;
-                color: #EAF0F8;
-                border: 1px solid #2A3852;
-                border-radius: 9px;
-                padding: 9px 15px;
-                font-size: 13px;
                 font-weight: 600;
             }
+            QPushButton {
+                min-height: 16px;
+                background: {theme.canvas};
+                color: {theme.primary};
+                border: 1px solid {theme.primary};
+                border-radius: 6px;
+                padding: 7px 12px;
+                font-size: 13px;
+                font-weight: 400;
+            }
             QPushButton:hover {
-                background: #1C2A43;
-                border-color: #465A7B;
-                color: #FFFFFF;
+                background: {theme.surface_hover};
+                border-color: {theme.primary_hover};
+                color: {theme.primary_hover};
             }
             QPushButton:pressed {
-                background: #435777;
-                border-color: #B8C1FF;
-                color: #FFFFFF;
+                background: {theme.primary_pressed};
+                border-color: {theme.primary_pressed};
+                color: {theme.selection_text};
             }
             QPushButton:focus {
-                border: 2px solid #A99EFF;
-                padding: 8px 14px;
+                border: 2px solid {theme.primary};
+                padding: 6px 11px;
             }
             QPushButton[clickFlash="true"] {
-                background: #516889;
-                border-color: #DCD7FF;
-                color: #FFFFFF;
+                background: {theme.primary_pressed};
+                border-color: {theme.primary_pressed};
+                color: {theme.selection_text};
             }
             QPushButton[compact="true"] {
                 min-height: 18px;
-                border-radius: 7px;
+                border-radius: 5px;
                 padding: 2px 9px;
                 font-size: 12px;
-                font-weight: 600;
+                font-weight: 400;
             }
             QPushButton[compact="true"]:focus {
                 padding: 1px 8px;
             }
             QPushButton:default {
-                background: #7C6CF2;
-                color: #FFFFFF;
-                border-color: #A99EFF;
+                background: {theme.primary};
+                color: {theme.selection_text};
+                border-color: {theme.primary};
             }
             QPushButton#accentButton {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7868E8, stop:1 #6555D9);
-                color: #FFFFFF;
-                border-color: #9F94FA;
+                background: {theme.primary};
+                color: {theme.selection_text};
+                border-color: {theme.primary};
             }
             QPushButton#accentButton:hover {
-                background: #7868E8;
-                color: #FFFFFF;
-                border-color: #C2BAFF;
+                background: {theme.primary_hover};
+                color: {theme.selection_text};
+                border-color: {theme.primary_hover};
             }
             QPushButton#accentButton:pressed {
-                background: #5144B8;
-                color: #FFFFFF;
-                border-color: #E0DCFF;
+                background: {theme.primary_pressed};
+                color: {theme.selection_text};
+                border-color: {theme.primary_pressed};
             }
             QPushButton#accentButton:focus {
-                border: 2px solid #D0CAFF;
-                color: #FFFFFF;
-                padding: 8px 14px;
+                border: 2px solid {theme.primary_hover};
+                color: {theme.selection_text};
+                padding: 6px 11px;
             }
             QPushButton#accentButton[clickFlash="true"] {
-                background: #4C3FB2;
-                color: #FFFFFF;
-                border-color: #FFFFFF;
+                background: {theme.primary_pressed};
+                color: {theme.selection_text};
+                border-color: {theme.primary_pressed};
             }
             QPushButton#secondaryButton {
-                background: #151F33;
-                color: #E6EDF7;
-                border-color: #2A3852;
+                background: {theme.secondary};
+                color: {theme.text};
+                border-color: {theme.border};
             }
             QPushButton#secondaryButton:hover {
-                background: #1D2B45;
-                border-color: #465A7B;
+                background: {theme.secondary_hover};
+                border-color: {theme.border_strong};
             }
             QPushButton#secondaryButton:pressed {
-                background: #384D70;
-                border-color: #A5B4FC;
+                background: {theme.secondary_pressed};
+                border-color: {theme.border_strong};
             }
             QPushButton#secondaryButton:focus {
-                border: 2px solid #A99EFF;
-                padding: 8px 14px;
+                border: 2px solid {theme.primary};
+                padding: 6px 11px;
             }
             QPushButton#secondaryButton[clickFlash="true"] {
-                background: #4B6082;
-                border-color: #D0D7FF;
-                color: #FFFFFF;
+                background: {theme.secondary_pressed};
+                border-color: {theme.primary};
+                color: {theme.text};
             }
             QPushButton#secondaryButton[timerActive="true"] {
-                background: #C97A2B;
-                color: #160D05;
-                border-color: #F0A75C;
+                background: {theme.log_tx};
+                color: #FFFFFF;
+                border-color: {theme.log_tx};
             }
             QPushButton#secondaryButton[timerActive="true"]:hover {
-                background: #DF913E;
-                border-color: #FFC078;
+                background: {theme.log_tx_utf8};
+                border-color: {theme.log_tx_utf8};
             }
             QPushButton#secondaryButton[timerActive="true"]:pressed {
-                background: #A95F1C;
+                background: {theme.log_tx};
                 color: #FFFFFF;
-                border-color: #FFD1A1;
+                border-color: {theme.log_tx};
             }
             QPushButton#secondaryButton[timerActive="true"][clickFlash="true"] {
-                background: #FFD2A3;
-                color: #281406;
-                border-color: #FFF1DF;
+                background: {theme.warning};
+                color: #161616;
+                border-color: {theme.warning};
             }
             QPushButton#dangerButton {
-                background: #351723;
-                color: #FDA4AF;
-                border-color: #6B2A42;
+                background: {theme.danger};
+                color: #FFFFFF;
+                border-color: {theme.danger};
             }
             QPushButton#dangerButton:hover {
-                background: #4A1C2C;
-                color: #FFD0D6;
-                border-color: #9F3E5D;
+                background: {theme.danger_hover};
+                color: #FFFFFF;
+                border-color: {theme.danger_hover};
             }
             QPushButton#dangerButton:pressed {
-                background: #D85C6F;
-                color: #17070A;
-                border-color: #FFD5DB;
+                background: {theme.danger_pressed};
+                color: #FFFFFF;
+                border-color: {theme.danger_pressed};
             }
             QPushButton#dangerButton:focus {
-                border: 2px solid #FB7185;
-                padding: 8px 14px;
+                border: 2px solid {theme.primary};
+                padding: 6px 11px;
             }
             QPushButton#accentButton[compact="true"]:focus,
             QPushButton#secondaryButton[compact="true"]:focus,
@@ -3684,53 +5060,57 @@ class MainWindow(QMainWindow):
                 padding: 1px 8px;
             }
             QPushButton#dangerButton[clickFlash="true"] {
-                background: #F87171;
-                color: #1D080B;
-                border-color: #FFE4E6;
+                background: {theme.danger_pressed};
+                color: #FFFFFF;
+                border-color: {theme.danger_pressed};
             }
             QPushButton:disabled,
             QPushButton#accentButton:disabled,
             QPushButton#secondaryButton:disabled,
             QPushButton#dangerButton:disabled {
-                background: #111827;
-                color: #566379;
-                border-color: #1F2A3D;
+                background: {theme.disabled_bg};
+                color: {theme.disabled_text};
+                border-color: {theme.disabled_bg};
             }
             QPushButton#busyButton,
             QPushButton#busyButton:disabled {
-                background: #B45309;
-                color: #FFFFFF;
-                border-color: #FBBF24;
+                background: {theme.warning};
+                color: #161616;
+                border-color: {theme.warning};
             }
             QScrollArea#deviceScroll {
-                background: #0A1120;
-                border: 1px solid #1E2A40;
-                border-radius: 14px;
+                background: {theme.surface_1};
+                border: 1px solid {theme.border};
+                border-radius: 9px;
             }
             QPlainTextEdit#logOutput {
-                background: #070C16;
-                color: #DCE7F5;
-                border: 1px solid #20304A;
-                border-radius: 14px;
-                padding: 12px;
-                selection-background-color: #5144B8;
-                font-family: Consolas;
+                background: {theme.log_bg};
+                color: {theme.log_text};
+                border: 1px solid {theme.border};
+                border-radius: 9px;
+                padding: 8px;
+                selection-background-color: {theme.selection_bg};
+                font-family: {mono_family};
                 font-size: 12px;
             }
             QPlainTextEdit#logOutput:focus {
-                border-color: #7C6CF2;
+                border-color: {theme.primary};
+            }
+            QLineEdit,
+            QTextEdit#inputBox {
+                font-family: {mono_family};
             }
             QTextEdit#inputBox,
             QComboBox,
             QLineEdit,
             QSpinBox {
-                background: #0A1120;
-                color: #EAF0F7;
-                border: 1px solid #273650;
-                border-radius: 10px;
+                background: {theme.surface_1};
+                color: {theme.text};
+                border: 1px solid {theme.border};
+                border-radius: 6px;
                 padding: 7px 10px;
                 min-height: 20px;
-                selection-background-color: #6555D9;
+                selection-background-color: {theme.selection_bg};
             }
             QTextEdit#inputBox {
                 padding: 10px;
@@ -3739,20 +5119,20 @@ class MainWindow(QMainWindow):
             QComboBox:hover,
             QLineEdit:hover,
             QSpinBox:hover {
-                border-color: #3A4D6D;
-                background: #0D1628;
+                border-color: {theme.border_strong};
+                background: {theme.surface_1};
             }
             QTextEdit#inputBox:focus,
             QComboBox:focus,
             QLineEdit:focus,
             QSpinBox:focus {
-                border: 2px solid #7C6CF2;
-                background: #0D1628;
+                border: 2px solid {theme.primary};
+                background: {theme.surface_1};
             }
             QComboBox[compact="true"],
             QLineEdit[compact="true"],
             QSpinBox[compact="true"] {
-                border-radius: 7px;
+                border-radius: 5px;
                 padding: 3px 7px;
                 min-height: 18px;
                 font-size: 12px;
@@ -3760,9 +5140,9 @@ class MainWindow(QMainWindow):
             QComboBox::drop-down {
                 width: 24px;
                 border: none;
-                background: #121C2E;
-                border-top-right-radius: 9px;
-                border-bottom-right-radius: 9px;
+                background: {theme.surface_2};
+                border-top-right-radius: 6px;
+                border-bottom-right-radius: 6px;
             }
             QComboBox[modeSelector="true"] {
                 padding-left: 6px;
@@ -3773,81 +5153,84 @@ class MainWindow(QMainWindow):
                 background: transparent;
             }
             QComboBox QAbstractItemView {
-                background: #111B2E;
-                color: #F4F7FB;
-                border: 1px solid #344664;
+                background: {theme.canvas};
+                color: {theme.text};
+                border: 1px solid {theme.border_strong};
                 border-radius: 8px;
                 padding: 5px;
-                selection-background-color: #6555D9;
+                selection-background-color: {theme.selection_bg};
                 outline: none;
             }
             QSpinBox::up-button,
             QSpinBox::down-button {
                 width: 18px;
-                background: #121C2E;
+                background: {theme.surface_2};
                 border: none;
             }
             QCheckBox#saveCheckBox {
-                color: #C7D2E2;
+                color: {theme.text_muted};
                 spacing: 8px;
             }
             QCheckBox#saveCheckBox:hover {
-                color: #FFFFFF;
+                color: {theme.text};
             }
             QCheckBox#saveCheckBox:focus {
-                color: #CFC9FF;
+                color: {theme.primary};
             }
             QCheckBox#globalLogOptionCheckBox {
-                color: #B7C4D6;
+                color: {theme.text_muted};
                 spacing: 5px;
                 font-size: 12px;
             }
             QCheckBox#globalLogOptionCheckBox:hover {
-                color: #FFFFFF;
+                color: {theme.text};
             }
             QCheckBox#globalLogOptionCheckBox:focus {
-                color: #DCD7FF;
+                color: {theme.primary};
             }
             QCheckBox#globalLogOptionCheckBox::indicator {
                 width: 15px;
                 height: 15px;
             }
             QSplitter::handle {
-                background: #19263B;
-                width: 4px;
-                margin: 8px 2px;
-                border-radius: 2px;
+                background: {theme.surface_2};
+                width: 6px;
+                margin: 4px 1px;
+                border-radius: 3px;
             }
             QSplitter::handle:hover {
-                background: #7C6CF2;
+                background: {theme.primary};
+            }
+            QSplitter::handle:focus {
+                background: {theme.primary_hover};
             }
             QScrollBar:vertical {
-                background: #080E19;
+                background: {theme.surface_1};
                 width: 11px;
                 margin: 2px;
                 border-radius: 5px;
             }
             QScrollBar::handle:vertical {
-                background: #2A3953;
+                background: {theme.border_strong};
                 min-height: 32px;
-                border-radius: 4px;
+                border-radius: 5px;
             }
             QScrollBar::handle:vertical:hover {
-                background: #536789;
+                background: {theme.text_muted};
             }
             QScrollBar:horizontal {
-                background: #080E19;
+                background: {theme.surface_1};
                 height: 11px;
                 margin: 2px;
                 border-radius: 5px;
             }
             QScrollBar::handle:horizontal {
-                background: #2A3953;
+                background: {theme.border_strong};
                 min-width: 32px;
-                border-radius: 4px;
+                border-radius: 5px;
             }
             QScrollBar::handle:horizontal:hover {
-                background: #536789;
+                background: {theme.text_muted};
             }
             QScrollBar::add-line,
             QScrollBar::sub-line {
@@ -3863,14 +5246,129 @@ class MainWindow(QMainWindow):
                 min-width: 86px;
             }
             QToolTip {
-                background: #111B2E;
-                color: #F4F7FB;
-                border: 1px solid #465A7B;
-                border-radius: 6px;
+                background: {theme.tooltip_bg};
+                color: {theme.tooltip_text};
+                border: 1px solid {theme.border_strong};
+                border-radius: 8px;
                 padding: 6px 8px;
+            }
+            QScrollArea#pageScroll {
+                background: {theme.canvas};
+                border: none;
+            }
+            QScrollArea#pageScroll > QWidget > QWidget {
+                background: {theme.canvas};
+            }
+            QScrollArea#commandHeaderScroll,
+            QScrollArea#commandHeaderScroll > QWidget > QWidget {
+                background: transparent;
+                border: none;
             }
             """
         )
+        for name in ThemeTokens.__dataclass_fields__:
+            base_style = base_style.replace(
+                "{theme." + name + "}",
+                str(getattr(theme, name)),
+            )
+        base_style = base_style.replace("{sans_family}", sans_family)
+        base_style = base_style.replace("{mono_family}", mono_family)
+
+        text_scale = self._ui_text_scale / 100
+        button_scale = self._ui_button_scale / 100
+        scaled_text = lambda value: max(8, round(value * text_scale))
+        scaled_button = lambda value: max(1, round(value * button_scale))
+        dynamic_style = f"""
+            QWidget {{
+                font-size: {scaled_text(14)}px;
+            }}
+            QWidget#appTitleBar {{
+                background: {theme.canvas};
+                border-bottom: 1px solid {theme.border};
+                min-height: {scaled_button(32)}px;
+            }}
+            QLabel#titleBarTitle {{
+                color: {theme.text};
+                font-size: {scaled_text(12)}px;
+                font-weight: 500;
+            }}
+            QLabel#titleLabel {{ font-size: {scaled_text(20)}px; }}
+            QLabel#sectionLabel {{ font-size: {scaled_text(18)}px; }}
+            QLabel#subTitleLabel {{ font-size: {scaled_text(13)}px; }}
+            QLabel#hintLabel {{ font-size: {scaled_text(12)}px; }}
+            QLabel#deviceNameLabel {{ font-size: {scaled_text(15)}px; }}
+            QLabel#rowHintLabel {{ font-size: {scaled_text(12)}px; }}
+            QLabel#fieldLabel {{ font-size: {scaled_text(14)}px; }}
+            QPushButton {{
+                min-height: {scaled_button(16)}px;
+                padding: {scaled_button(7)}px {scaled_button(12)}px;
+                font-size: {scaled_text(13)}px;
+            }}
+            QPushButton:focus,
+            QPushButton#accentButton:focus,
+            QPushButton#secondaryButton:focus,
+            QPushButton#dangerButton:focus {{
+                padding: {scaled_button(6)}px {scaled_button(11)}px;
+            }}
+            QPushButton[compact="true"] {{
+                min-height: {scaled_button(18)}px;
+                padding: {scaled_button(2)}px {scaled_button(9)}px;
+                font-size: {scaled_text(12)}px;
+            }}
+            QPushButton[compact="true"]:focus,
+            QPushButton#accentButton[compact="true"]:focus,
+            QPushButton#secondaryButton[compact="true"]:focus,
+            QPushButton#dangerButton[compact="true"]:focus {{
+                padding: {scaled_button(1)}px {scaled_button(8)}px;
+            }}
+            QPushButton#titleBarAction {{
+                background: {theme.canvas};
+                color: {theme.primary};
+                border: 1px solid {theme.primary};
+                border-radius: 5px;
+                min-height: {scaled_button(20)}px;
+                padding: {scaled_button(2)}px {scaled_button(9)}px;
+                font-size: {scaled_text(12)}px;
+            }}
+            QPushButton#titleBarAction:hover,
+            QPushButton#titleBarAction:checked {{
+                background: {theme.primary};
+                border-color: {theme.primary};
+                color: {theme.selection_text};
+            }}
+            QPushButton#windowControlButton,
+            QPushButton#closeWindowButton {{
+                background: transparent;
+                color: {theme.text};
+                border: none;
+                border-radius: 0;
+                min-width: {scaled_button(32)}px;
+                min-height: {scaled_button(22)}px;
+                padding: {scaled_button(2)}px {scaled_button(8)}px;
+                font-size: {scaled_text(14)}px;
+            }}
+            QPushButton#windowControlButton:hover {{ background: {theme.surface_2}; }}
+            QPushButton#closeWindowButton:hover {{
+                background: #C42B1C;
+                color: {theme.selection_text};
+            }}
+            QPlainTextEdit#logOutput {{ font-size: {scaled_text(12)}px; }}
+            QComboBox[compact="true"],
+            QLineEdit[compact="true"],
+            QSpinBox[compact="true"],
+            QCheckBox#globalLogOptionCheckBox {{
+                font-size: {scaled_text(12)}px;
+            }}
+        """
+        self.setProperty("themeMode", self._resolved_theme)
+        self.setStyleSheet(base_style + dynamic_style)
+        if hasattr(self, "terminal_page"):
+            self.terminal_page.set_ui_scale(
+                self._ui_text_scale,
+                self._ui_button_scale,
+            )
+            self.terminal_page._render_log_entries()
+
     def show_home(self) -> None:
         self._snapshot_current_project(persist=True)
         self.stop_scan_updates(clear_devices=False)
@@ -3965,6 +5463,65 @@ class MainWindow(QMainWindow):
         self.terminal_page.clear_logs()
         self._rx_history.clear()
         self.terminal_page.set_status("已清空当前日志缓存。")
+
+    def _create_shared_log_file(self) -> Path | None:
+        log_text = self.terminal_page.current_log_text()
+        if not log_text:
+            QMessageBox.information(self, "分享日志", "当前没有可分享的日志。")
+            return None
+        try:
+            share_dir = self.logs_dir / SHARE_LOG_DIR_NAME
+            share_dir.mkdir(parents=True, exist_ok=True)
+            cutoff = time.time() - SHARE_LOG_MAX_AGE_SECONDS
+            for cached_file in share_dir.glob("*.txt"):
+                try:
+                    if cached_file.stat().st_mtime < cutoff:
+                        cached_file.unlink()
+                except OSError:
+                    continue
+            device_name = sanitize_filename(
+                self.terminal_page.current_device_name
+            )[:48]
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            path = share_dir / f"{device_name}_{timestamp}.txt"
+            path.write_text(log_text, encoding="utf-8")
+            return path
+        except OSError as exc:
+            QMessageBox.critical(self, "分享日志", f"创建分享文件失败：{exc}")
+            return None
+
+    @staticmethod
+    def _copy_shared_file_to_clipboard(path: Path) -> None:
+        mime_data = QMimeData()
+        mime_data.setUrls([QUrl.fromLocalFile(str(path.resolve()))])
+        QApplication.clipboard().setMimeData(mime_data)
+
+    def _copy_and_reveal_shared_file(self, path: Path) -> bool:
+        try:
+            self._copy_shared_file_to_clipboard(path)
+        except RuntimeError as exc:
+            QMessageBox.critical(self, "分享日志", f"复制日志文件失败：{exc}")
+            return False
+        if not reveal_file_in_explorer(path):
+            QMessageBox.warning(
+                self,
+                "分享日志",
+                "日志 TXT 已复制为文件，但无法打开资源管理器。\n"
+                f"文件位置：{path}",
+            )
+            return False
+        return True
+
+    def copy_and_reveal_logs(self) -> None:
+        path = self._create_shared_log_file()
+        if path is None or not self._copy_and_reveal_shared_file(path):
+            return
+        QMessageBox.information(
+            self,
+            "分享日志",
+            "日志 TXT 已复制为文件并在资源管理器中定位。\n"
+            "可直接粘贴或拖入微信、企业微信或 QQ。",
+        )
 
     def disconnect_and_back(self) -> None:
         self.terminal_page.stop_all_timers()
@@ -4466,7 +6023,6 @@ class MainWindow(QMainWindow):
 def main() -> int:
     app = QApplication(sys.argv)
     configure_application(app)
-    app.setFont(QFont("Microsoft YaHei UI", 10))
     window = MainWindow()
     window.show()
     return app.exec()

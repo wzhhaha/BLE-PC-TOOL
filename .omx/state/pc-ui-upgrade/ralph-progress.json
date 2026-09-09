@@ -1,0 +1,30 @@
+{
+  "scope": "pc-ui-upgrade",
+  "iteration": 4,
+  "score": 94,
+  "threshold": 90,
+  "passed": true,
+  "verdict": "pass",
+  "category_match": true,
+  "differences": [
+    "The mode selectors now closely wrap their text instead of reserving an empty arrow gutter.",
+    "The command input is 188px at 100% scale, approximately 60% of its measured 314px width before this iteration.",
+    "The timer field is 58px at 100% scale and is sized for five digits; action buttons remain compact.",
+    "Unused space remains inside the full-width command row container, but no input or button consumes it."
+  ],
+  "suggestions": [
+    "Keep the compact field widths and trailing layout stretch.",
+    "Retain the full-width row container so selection and row separation remain clear in the data-dense desktop layout."
+  ],
+  "reasoning": "The updated command rows meet the compact Windows engineering-tool target: mode controls have no visible wasted gutter, command content is reduced to the requested 60%, five-digit timing remains readable, and buttons no longer expand into the freed space.",
+  "generated_screenshots": [
+    ".omx/state/pc-ui-upgrade/screenshots/light_terminal.png",
+    ".omx/state/pc-ui-upgrade/screenshots/dark_terminal.png",
+    ".omx/state/pc-ui-upgrade/screenshots/light_terminal_600x480.png",
+    ".omx/state/pc-ui-upgrade/compact-command-row.png"
+  ],
+  "next_actions": [
+    "Completed: 52 automated tests passed.",
+    "Completed: rebuilt and smoke-tested the packaged executable on the 125% mixed-DPI secondary monitor."
+  ]
+}

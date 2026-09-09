@@ -12,7 +12,7 @@
       },
       "commands": [
         {
-          "id": "command-1-e52b6a84",
+          "id": "command-1-9ab319bb",
           "mode": "ESCAPED_STRING",
           "intervalMs": 1000,
           "content": ""
@@ -31,7 +31,67 @@
       },
       "commands": [
         {
-          "id": "command-1-9b050fcd",
+          "id": "command-1-0071ed69",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-2-03cccf4d",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-3-c376601d",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-4-b3511a61",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-5-7aae70a2",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-6-c6d56e14",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-7-f504d4a0",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-8-c41d9bd8",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-9-d9695189",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-10-ac7d2583",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1000,
+          "content": ""
+        },
+        {
+          "id": "command-11-44a739af",
           "mode": "ESCAPED_STRING",
           "intervalMs": 1000,
           "content": ""
@@ -50,7 +110,7 @@
       },
       "commands": [
         {
-          "id": "command-1-350920a9",
+          "id": "command-1-a76adf35",
           "mode": "ESCAPED_STRING",
           "intervalMs": 1000,
           "content": ""
@@ -59,7 +119,11 @@
     }
   ],
   "settings": {
-    "startup_animation_ms": 500,
-    "always_on_top": false
+    "startup_animation_fast": true,
+    "always_on_top": false,
+    "auto_scroll_logs": true,
+    "ui_text_scale_percent": 100,
+    "ui_button_scale_percent": 100,
+    "ui_theme_mode": "system"
   }
 }

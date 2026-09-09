@@ -50,8 +50,12 @@ $commonArguments = @(
 )
 
 if (Test-Path $venvPython) {
-    & $venvPython -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)"
-    if ($LASTEXITCODE -eq 0) {
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $venvPython -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)" *> $null
+    $venvHasPyInstaller = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = $previousErrorActionPreference
+    if ($venvHasPyInstaller) {
         & $venvPython -m PyInstaller @commonArguments $entryPoint
         exit $LASTEXITCODE
     }

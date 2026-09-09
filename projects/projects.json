@@ -12,10 +12,58 @@
       },
       "commands": [
         {
-          "id": "command-1-0bd01294",
+          "id": "command-1-cc1f720b",
           "mode": "ESCAPED_STRING",
           "intervalMs": 1000,
-          "content": ""
+          "content": "APP+GET COMPACT_COMMAND_0"
+        },
+        {
+          "id": "command-2-37110924",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1100,
+          "content": "APP+GET COMPACT_COMMAND_1"
+        },
+        {
+          "id": "command-3-aa0b487a",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1200,
+          "content": "APP+GET COMPACT_COMMAND_2"
+        },
+        {
+          "id": "command-4-f20392f5",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1300,
+          "content": "APP+GET COMPACT_COMMAND_3"
+        },
+        {
+          "id": "command-5-8e70fa18",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1400,
+          "content": "APP+GET COMPACT_COMMAND_4"
+        },
+        {
+          "id": "command-6-29d60cec",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1500,
+          "content": "APP+GET COMPACT_COMMAND_5"
+        },
+        {
+          "id": "command-7-0c78e0f2",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1600,
+          "content": "APP+GET COMPACT_COMMAND_6"
+        },
+        {
+          "id": "command-8-ed1a889f",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1700,
+          "content": "APP+GET COMPACT_COMMAND_7"
+        },
+        {
+          "id": "command-9-ef3969c1",
+          "mode": "ESCAPED_STRING",
+          "intervalMs": 1800,
+          "content": "APP+GET COMPACT_COMMAND_8"
         }
       ]
     },
@@ -35,6 +83,9 @@
   "settings": {
     "startup_animation_fast": true,
     "always_on_top": false,
-    "auto_scroll_logs": false
+    "auto_scroll_logs": false,
+    "ui_text_scale_percent": 160,
+    "ui_button_scale_percent": 160,
+    "ui_theme_mode": "dark"
   }
 }

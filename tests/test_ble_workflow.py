@@ -1,16 +1,26 @@
 import asyncio
+import ctypes
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+)
 
 import main
 
@@ -85,6 +95,21 @@ class BleWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def tearDown(self):
+        QApplication.clipboard().clear()
+        for widget in QApplication.topLevelWidgets():
+            if isinstance(widget, main.MainWindow):
+                widget.startup_page.stop()
+                widget.controller.shutdown()
+                widget.hide()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.app.processEvents()
+
+    @classmethod
+    def tearDownClass(cls):
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        cls.app.processEvents()
+
     def test_project_id_survives_rename_and_serialization(self):
         project = main.ProjectConfig(
             name="Original",
@@ -151,24 +176,326 @@ class BleWorkflowTests(unittest.TestCase):
         window.controller.shutdown()
         window.deleteLater()
 
-    def test_topmost_button_is_beside_outer_home_title(self):
+    def test_title_bar_places_settings_and_topmost_after_title(self):
         window = main.MainWindow()
 
-        topmost_index = window.home_page.title_layout.indexOf(
-            window.home_page.topmost_button
+        title_layout = window.title_bar.layout()
+        title_index = title_layout.indexOf(window.title_bar.title_label)
+        settings_index = title_layout.indexOf(window.title_bar.settings_button)
+        topmost_index = title_layout.indexOf(window.title_bar.topmost_button)
+        self.assertEqual(window.home_page.hachi_button.text(), "哈气")
+        self.assertEqual(settings_index, title_index + 1)
+        self.assertEqual(topmost_index, settings_index + 1)
+        self.assertTrue(window.windowFlags() & Qt.FramelessWindowHint)
+        self.assertEqual(window.minimumSize().width(), main.MIN_WINDOW_WIDTH)
+        self.assertEqual(window.minimumSize().height(), main.MIN_WINDOW_HEIGHT)
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_resize_hit_test_maps_eight_edges_and_disabled_state(self):
+        self.assertEqual(main.resize_hit_test(QPoint(0, 0), 600, 480), main.HTTOPLEFT)
+        self.assertEqual(main.resize_hit_test(QPoint(599, 0), 600, 480), main.HTTOPRIGHT)
+        self.assertEqual(main.resize_hit_test(QPoint(0, 479), 600, 480), main.HTBOTTOMLEFT)
+        self.assertEqual(main.resize_hit_test(QPoint(599, 479), 600, 480), main.HTBOTTOMRIGHT)
+        self.assertEqual(main.resize_hit_test(QPoint(0, 240), 600, 480), main.HTLEFT)
+        self.assertEqual(main.resize_hit_test(QPoint(599, 240), 600, 480), main.HTRIGHT)
+        self.assertEqual(main.resize_hit_test(QPoint(300, 0), 600, 480), main.HTTOP)
+        self.assertEqual(main.resize_hit_test(QPoint(300, 479), 600, 480), main.HTBOTTOM)
+        self.assertIsNone(main.resize_hit_test(QPoint(300, 240), 600, 480))
+        self.assertIsNone(main.resize_hit_test(QPoint(0, 0), 600, 480, enabled=False))
+        self.assertTrue(main.resize_edges_for_hit(main.HTBOTTOMRIGHT) & Qt.Edge.BottomEdge)
+        self.assertTrue(main.resize_edges_for_hit(main.HTBOTTOMRIGHT) & Qt.Edge.RightEdge)
+
+    def test_native_resize_hit_test_uses_secondary_screen_physical_geometry(self):
+        # At 150% scaling a 1536px native window is 1024 Qt logical pixels.
+        # Native x=1200 is still inside and must not be compared to 1024.
+        origin = QPoint(-2560, 120)
+        packed_point = ((600 & 0xFFFF) << 16) | (-1025 & 0xFFFF)
+        self.assertEqual(
+            main.native_screen_point_from_lparam(packed_point),
+            QPoint(-1025, 600),
         )
-        title_index = window.home_page.title_layout.indexOf(
-            next(
-                label
-                for label in window.home_page.findChildren(QLabel)
-                if label.objectName() == "titleLabel"
+        self.assertIsNone(
+            main.native_resize_hit_test(
+                QPoint(-1360, 600), origin, 1536, 960, dpi=144
             )
         )
-        self.assertEqual(window.home_page.hachi_button.text(), "哈气")
-        self.assertEqual(topmost_index, title_index + 1)
         self.assertEqual(
-            window.home_page.actions_layout.indexOf(window.home_page.topmost_button),
-            -1,
+            main.native_resize_hit_test(
+                QPoint(-1025, 600), origin, 1536, 960, dpi=144
+            ),
+            main.HTRIGHT,
+        )
+        self.assertEqual(
+            main.native_resize_hit_test(
+                QPoint(-2560, 1079), origin, 1536, 960, dpi=144
+            ),
+            main.HTBOTTOMLEFT,
+        )
+        self.assertIsNone(
+            main.native_resize_hit_test(
+                QPoint(-1025, 600),
+                origin,
+                1536,
+                960,
+                dpi=144,
+                enabled=False,
+            )
+        )
+
+    def test_win32_resize_geometry_uses_outer_window_rect(self):
+        class FakeUser32:
+            def __init__(self):
+                self.GetWindowRect = Mock(side_effect=self._get_window_rect)
+                self.GetClientRect = Mock(
+                    side_effect=AssertionError("client rect must not drive resize hit-test")
+                )
+                self.GetDpiForWindow = Mock(return_value=144)
+
+            def _get_window_rect(self, hwnd, rect_pointer):
+                rect = rect_pointer._obj
+                rect.left = 100
+                rect.top = 200
+                rect.right = 1435
+                rect.bottom = 1192
+                return 1
+
+        fake_user32 = FakeUser32()
+        with patch.object(main.sys, "platform", "win32"):
+            origin, width, height, dpi = main.get_win32_window_geometry(
+                1234, fake_user32
+            )
+
+        self.assertEqual(origin, QPoint(100, 200))
+        self.assertEqual(width, 1335)
+        self.assertEqual(height, 992)
+        self.assertEqual(dpi, 144)
+        fake_user32.GetWindowRect.assert_called_once()
+        fake_user32.GetClientRect.assert_not_called()
+
+    def test_native_event_uses_win32_message_window_handle(self):
+        window = main.MainWindow()
+        message = main.wintypes.MSG()
+        message.hWnd = main.wintypes.HWND(4321)
+        message.message = 0x0084
+        message.lParam = 0
+
+        with (
+            patch.object(main.sys, "platform", "win32"),
+            patch.object(
+                main,
+                "get_win32_window_geometry",
+                return_value=(QPoint(0, 0), 800, 600, 96),
+            ) as geometry,
+            patch.object(main, "native_resize_hit_test", return_value=main.HTRIGHT),
+        ):
+            handled, result = window.nativeEvent(
+                b"windows_generic_MSG", ctypes.addressof(message)
+            )
+
+        self.assertTrue(handled)
+        self.assertEqual(result, main.HTRIGHT)
+        geometry.assert_called_once_with(4321)
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_apply_windows_resizable_style_uses_pointer_safe_win32_calls(self):
+        hwnd = 0x1234567887654321
+        original_style = 0x10000000
+        get_long = Mock(return_value=original_style)
+        set_long = Mock(return_value=original_style)
+        set_pos = Mock(return_value=1)
+        kernel32 = SimpleNamespace(SetLastError=Mock(), GetLastError=Mock(return_value=0))
+        user32 = SimpleNamespace(
+            GetWindowLongPtrW=get_long,
+            SetWindowLongPtrW=set_long,
+            SetWindowPos=set_pos,
+        )
+
+        with patch.object(main.sys, "platform", "win32"):
+            self.assertTrue(main.apply_windows_resizable_style(hwnd, user32, kernel32))
+
+        self.assertEqual(get_long.argtypes, (main.wintypes.HWND, ctypes.c_int))
+        self.assertEqual(get_long.restype, ctypes.c_ssize_t)
+        self.assertEqual(set_long.argtypes, (main.wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t))
+        self.assertEqual(set_long.restype, ctypes.c_ssize_t)
+        self.assertEqual(set_pos.restype, main.wintypes.BOOL)
+        self.assertEqual(get_long.call_args.args[0].value, hwnd)
+        self.assertEqual(get_long.call_args.args[1], main.GWL_STYLE)
+        written_style = set_long.call_args.args[2]
+        self.assertEqual(written_style & main.WINDOW_RESIZABLE_STYLE, main.WINDOW_RESIZABLE_STYLE)
+        self.assertEqual(set_pos.call_args.args[6] & main.SWP_FRAMECHANGED, main.SWP_FRAMECHANGED)
+
+    def test_apply_windows_resizable_style_logs_win32_failure(self):
+        user32 = SimpleNamespace(
+            GetWindowLongPtrW=Mock(return_value=0),
+            SetWindowLongPtrW=Mock(),
+            SetWindowPos=Mock(),
+        )
+        kernel32 = SimpleNamespace(SetLastError=Mock(), GetLastError=Mock(return_value=5))
+
+        with patch.object(main.sys, "platform", "win32"):
+            with self.assertLogs(main.LOGGER.name, level="DEBUG") as logs:
+                self.assertFalse(main.apply_windows_resizable_style(1, user32, kernel32))
+
+        self.assertIn("GetWindowLong failed", "\n".join(logs.output))
+
+    def test_apply_windows_resizable_style_uses_32bit_fallback(self):
+        get_long = Mock(return_value=0x10000000)
+        set_long = Mock(return_value=0x10000000)
+        set_pos = Mock(return_value=1)
+        kernel32 = SimpleNamespace(SetLastError=Mock(), GetLastError=Mock(return_value=0))
+        user32 = SimpleNamespace(
+            GetWindowLongW=get_long,
+            SetWindowLongW=set_long,
+            SetWindowPos=set_pos,
+        )
+
+        with (
+            patch.object(main.sys, "platform", "win32"),
+            patch.object(main.ctypes, "sizeof", return_value=4),
+        ):
+            self.assertTrue(main.apply_windows_resizable_style(7, user32, kernel32))
+
+        self.assertEqual(get_long.argtypes, (main.wintypes.HWND, ctypes.c_int))
+        self.assertEqual(get_long.restype, ctypes.c_long)
+        self.assertEqual(set_long.argtypes, (main.wintypes.HWND, ctypes.c_int, ctypes.c_long))
+
+    def test_ui_scale_normalization_and_dialog_preview_cancel(self):
+        self.assertEqual(main.normalize_ui_scale(None), 100)
+        self.assertEqual(main.normalize_ui_scale(79), 80)
+        self.assertEqual(main.normalize_ui_scale(133), 135)
+        self.assertEqual(main.normalize_ui_scale(999), 160)
+        self.assertEqual(main.normalize_ui_theme_mode(None), main.UI_THEME_SYSTEM)
+        self.assertEqual(main.normalize_ui_theme_mode("dark"), main.UI_THEME_DARK)
+        self.assertEqual(main.normalize_ui_theme_mode("bad"), main.UI_THEME_SYSTEM)
+        self.assertEqual(
+            main.resolve_ui_theme_mode(main.UI_THEME_SYSTEM, main.UI_THEME_DARK),
+            main.UI_THEME_DARK,
+        )
+        self.assertEqual(
+            main.read_windows_theme_mode(lambda _name: 0),
+            main.UI_THEME_DARK,
+        )
+
+        previews = []
+        dialog = main.UiSettingsDialog(
+            100,
+            120,
+            main.UI_THEME_SYSTEM,
+            lambda text, button, theme: previews.append((text, button, theme)),
+        )
+        dialog.text_slider.setValue(133)
+        QApplication.processEvents()
+        self.assertEqual(dialog.text_slider.value(), 135)
+        self.assertEqual(previews[-1], (135, 120, main.UI_THEME_SYSTEM))
+        dialog.theme_box.setCurrentIndex(dialog.theme_box.findData(main.UI_THEME_DARK))
+        QApplication.processEvents()
+        self.assertEqual(previews[-1], (135, 120, main.UI_THEME_DARK))
+
+        dialog.reject()
+        self.assertEqual(previews[-1], (100, 120, main.UI_THEME_SYSTEM))
+        dialog.deleteLater()
+
+    def test_scale_settings_round_trip_in_project_file(self):
+        window = main.MainWindow()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            window.projects_dir = Path(temp_dir)
+            window.projects_path = Path(temp_dir) / "projects.json"
+            window._ui_text_scale = 135
+            window._ui_button_scale = 155
+            window._ui_theme_mode = main.UI_THEME_DARK
+            window._write_project_file(window._projects)
+
+            settings = json.loads(
+                window.projects_path.read_text(encoding="utf-8")
+            )["settings"]
+            self.assertEqual(settings[main.UI_TEXT_SCALE_SETTING_KEY], 135)
+            self.assertEqual(settings[main.UI_BUTTON_SCALE_SETTING_KEY], 155)
+            self.assertEqual(settings[main.UI_THEME_MODE_SETTING_KEY], main.UI_THEME_DARK)
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_account_dialog_hides_server_and_shows_welcome(self):
+        client = SimpleNamespace(
+            is_logged_in=False,
+            username="",
+            uses_insecure_http=True,
+            login=Mock(),
+            logout=Mock(),
+        )
+        dialog = main.CloudAccountDialog(client)
+
+        self.assertFalse(hasattr(dialog, "server_input"))
+        visible_text = "\n".join(
+            widget.text()
+            for widget_type in (QLabel, QLineEdit, QPushButton)
+            for widget in dialog.findChildren(widget_type)
+        )
+        self.assertNotIn("175.178.184.119", visible_text)
+        self.assertNotIn("服务器地址", visible_text)
+
+        client.is_logged_in = True
+        client.username = "tester"
+        dialog.refresh_status()
+        self.assertEqual(dialog.status_label.text(), "欢迎你 tester")
+        self.assertTrue(dialog.login_form_widget.isHidden())
+        dialog.deleteLater()
+
+    def test_responsive_desktop_layout_at_minimum_window_size(self):
+        window = main.MainWindow()
+        window._preview_ui_scale(100, 100, main.UI_THEME_DARK)
+        window.resize(1180, 780)
+        window.stack.setCurrentWidget(window.home_page)
+        window.show()
+        QApplication.processEvents()
+        wide_home_rows = {
+            window.home_page.actions_layout.itemAt(index).geometry().y()
+            for index in range(window.home_page.actions_layout.count())
+        }
+        self.assertEqual(len(wide_home_rows), 1)
+
+        window.resize(main.MIN_WINDOW_WIDTH, main.MIN_WINDOW_HEIGHT)
+        window.stack.setCurrentWidget(window.home_page)
+        QApplication.processEvents()
+
+        self.assertEqual(window.size().width(), 600)
+        self.assertEqual(window.size().height(), 480)
+        self.assertFalse(window.home_page.title_label.wordWrap())
+        available = window.home_page.actions_widget.width()
+        required = window.home_page.actions_layout.sizeHint().width()
+        home_rows = {
+            window.home_page.actions_layout.itemAt(index).geometry().y()
+            for index in range(window.home_page.actions_layout.count())
+        }
+        self.assertEqual(len(home_rows) > 1, required > available)
+
+        window.stack.setCurrentWidget(window.scan_page)
+        QApplication.processEvents()
+        self.assertEqual(
+            window.scan_page.scan_button.geometry().y(),
+            window.scan_page.title_label.geometry().y(),
+        )
+
+        window.stack.setCurrentWidget(window.terminal_page)
+        QApplication.processEvents()
+        self.assertGreaterEqual(window.terminal_page.splitter.width(), 1)
+        self.assertFalse(window.terminal_page.device_label.wordWrap())
+        self.assertNotIn(
+            "发送模式",
+            [label.text() for label in window.terminal_page.findChildren(QLabel)],
+        )
+        self.assertTrue(window.terminal_page.responsive_header.is_stacked)
+        command_row = window.terminal_page.command_rows[0]
+        self.assertLessEqual(
+            abs(command_row.mode_box.geometry().y() - command_row.delete_button.geometry().y()),
+            1,
+        )
+        self.assertEqual(
+            window.terminal_page.command_scroll.horizontalScrollBarPolicy(),
+            Qt.ScrollBarAsNeeded,
         )
 
         window.controller.shutdown()
@@ -730,10 +1057,10 @@ class BleWorkflowTests(unittest.TestCase):
         window.controller.disconnect_from_device = Mock()
         window.controller._is_connected = True
 
-        top_bar = window.terminal_page.layout().itemAt(0).layout()
+        connection_row = window.terminal_page.top_action_row.flow_layout
         self.assertLess(
-            top_bar.indexOf(window.terminal_page.disconnect_button),
-            top_bar.indexOf(window.terminal_page.pair_button),
+            connection_row.indexOf(window.terminal_page.disconnect_button),
+            connection_row.indexOf(window.terminal_page.pair_button),
         )
         window.terminal_page.disconnect_button.click()
 
@@ -774,12 +1101,14 @@ class BleWorkflowTests(unittest.TestCase):
             "QPushButton#accentButton:pressed",
             "QPushButton#accentButton:focus",
             'QPushButton#accentButton[clickFlash="true"]',
-            "QPushButton#busyButton:disabled",
         )
         for selector in selectors:
             block_start = style_sheet.index(selector)
             block_end = style_sheet.index("}", block_start)
             self.assertIn("color: #FFFFFF;", style_sheet[block_start:block_end])
+        busy_start = style_sheet.index("QPushButton#busyButton:disabled")
+        busy_end = style_sheet.index("}", busy_start)
+        self.assertIn("color: #161616;", style_sheet[busy_start:busy_end])
 
         self.assertNotIn("QScrollArea#deviceScroll QWidget", style_sheet)
 
@@ -909,6 +1238,37 @@ class BleWorkflowTests(unittest.TestCase):
 
         dispatch.assert_called_once_with(b"A", False)
         row.deleteLater()
+
+    def test_command_fields_and_mode_selectors_are_compact(self):
+        row = main.CommandRow(Mock(return_value=True), Mock())
+        row.apply_ui_scale(100, 100)
+
+        self.assertEqual(row.content_input.width(), 188)
+        self.assertEqual(row.content_input.minimumWidth(), 188)
+        self.assertEqual(row.content_input.maximumWidth(), 188)
+        expected_interval_width = (
+            row.interval_spin.fontMetrics().horizontalAdvance("99999") + 18
+        )
+        self.assertEqual(row.interval_spin.width(), expected_interval_width)
+        self.assertLess(row.interval_spin.width(), 88)
+        self.assertEqual(
+            row.mode_box.width(),
+            main.compact_mode_selector_width(row.mode_box, 100),
+        )
+        self.assertLess(row.mode_box.width(), 70)
+        self.assertGreaterEqual(row.refresh_minimum_width(), row.content_input.width())
+
+        callbacks = [lambda *_args: None for _ in range(13)]
+        page = main.TerminalPage(*callbacks)
+        page.set_ui_scale(100, 100)
+        self.assertEqual(
+            page.mode_box.width(),
+            main.compact_mode_selector_width(page.mode_box, 100),
+        )
+        self.assertLess(page.mode_box.width(), 89)
+
+        row.deleteLater()
+        page.deleteLater()
 
     def test_command_timer_supports_zero_minimum_and_long_intervals(self):
         dispatch_one = Mock(return_value=True)
@@ -1073,6 +1433,7 @@ class BleWorkflowTests(unittest.TestCase):
         window.deleteLater()
     def test_log_timestamp_and_separator_use_vivid_colors(self):
         window = main.MainWindow()
+        window._preview_ui_scale(100, 100, main.UI_THEME_LIGHT)
         message = (
             f"[12:34:56.789] TX  HEX: 41"
             f"{main.LOG_SECTION_SEPARATOR}UTF8: A"
@@ -1101,9 +1462,126 @@ class BleWorkflowTests(unittest.TestCase):
         separator_color = next(
             color for text, color in fragments if text == main.LOG_SECTION_SEPARATOR
         )
+        tx_color = next(
+            color for text, color in fragments if "TX  HEX: 41" in text
+        )
+        tx_utf8_color = next(
+            color for text, color in fragments if text == "UTF8: A"
+        )
         self.assertEqual(timestamp_color, main.LOG_TIMESTAMP_COLOR)
         self.assertEqual(separator_color, main.LOG_SEPARATOR_COLOR)
+        self.assertEqual(tx_color, main.LOG_TX_COLOR)
+        self.assertEqual(tx_utf8_color, main.LOG_TX_UTF8_COLOR)
 
+        rx_message = (
+            f"[12:34:56.790] RX  HEX: 42"
+            f"{main.LOG_SECTION_SEPARATOR}UTF8: B"
+        )
+        window.terminal_page.add_log(rx_message, "rx")
+        rx_fragments = []
+        block = window.terminal_page.log_output.document().lastBlock()
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            if fragment.isValid():
+                rx_fragments.append(
+                    (
+                        fragment.text(),
+                        fragment.charFormat().foreground().color().name().upper(),
+                    )
+                )
+            iterator += 1
+        self.assertEqual(
+            next(color for text, color in rx_fragments if "RX  HEX: 42" in text),
+            main.LOG_RX_COLOR,
+        )
+        self.assertEqual(
+            next(color for text, color in rx_fragments if text == "UTF8: B"),
+            main.LOG_RX_UTF8_COLOR,
+        )
+
+        window.terminal_page.clear_logs()
+        window._preview_ui_scale(100, 100, main.UI_THEME_DARK)
+        window.terminal_page.add_log(message, "tx")
+        dark_fragments = []
+        block = window.terminal_page.log_output.document().firstBlock()
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            if fragment.isValid():
+                dark_fragments.append(
+                    (
+                        fragment.text(),
+                        fragment.charFormat().foreground().color().name().upper(),
+                    )
+                )
+            iterator += 1
+        self.assertEqual(
+            next(color for text, color in dark_fragments if "TX  HEX: 41" in text),
+            main.DESKTOP_THEMES[main.UI_THEME_DARK].log_tx,
+        )
+        self.assertEqual(
+            next(color for text, color in dark_fragments if text == "UTF8: A"),
+            main.DESKTOP_THEMES[main.UI_THEME_DARK].log_tx_utf8,
+        )
+        self.assertEqual(window.terminal_page.log_output.toPlainText(), message)
+
+        window.controller.shutdown()
+        window.deleteLater()
+
+    def test_share_log_file_contains_current_log_and_copies_file(self):
+        window = main.MainWindow()
+        record = main.DeviceRecord(
+            "测试:/设备",
+            "AA:00:00:00:00:01",
+            "-50",
+            object(),
+        )
+        window.terminal_page.set_connection_info(record, "write", "notify")
+        window.terminal_page.add_log("TX  UTF8: 你好", "tx")
+        window.terminal_page.add_log("RX  HEX: 41", "rx")
+        window.terminal_page.add_log("连接状态正常", "sys")
+        self.assertTrue(window.terminal_page.share_log_button.isEnabled())
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            window.logs_dir = Path(temp_dir)
+            share_dir = window.logs_dir / main.SHARE_LOG_DIR_NAME
+            share_dir.mkdir(parents=True)
+            old_file = share_dir / "old.txt"
+            old_file.write_text("old", encoding="utf-8")
+            old_time = main.time.time() - main.SHARE_LOG_MAX_AGE_SECONDS - 10
+            os.utime(old_file, (old_time, old_time))
+
+            path = window._create_shared_log_file()
+            self.assertIsNotNone(path)
+            self.assertFalse(old_file.exists())
+            self.assertNotIn(":", path.name)
+            self.assertNotIn("/", path.name)
+            self.assertEqual(
+                path.read_text(encoding="utf-8"),
+                "TX  UTF8: 你好\nRX  HEX: 41\n连接状态正常",
+            )
+
+            with (
+                patch.object(main, "reveal_file_in_explorer", return_value=True) as reveal,
+                patch.object(main.QMessageBox, "information"),
+            ):
+                window.copy_and_reveal_logs()
+            reveal.assert_called_once()
+            clipboard_urls = QApplication.clipboard().mimeData().urls()
+            self.assertEqual(len(clipboard_urls), 1)
+            self.assertTrue(Path(clipboard_urls[0].toLocalFile()).is_file())
+
+            with (
+                patch.object(main, "reveal_file_in_explorer", return_value=False),
+                patch.object(main.QMessageBox, "warning") as warning,
+            ):
+                self.assertFalse(window._copy_and_reveal_shared_file(path))
+            warning.assert_called_once()
+            self.assertIn(str(path), warning.call_args.args[2])
+
+        window.terminal_page.clear_logs()
+        self.assertFalse(window.terminal_page.share_log_button.isEnabled())
         window.controller.shutdown()
         window.deleteLater()
 

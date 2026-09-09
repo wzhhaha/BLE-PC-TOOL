@@ -1,16 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_submodules
 
-hiddenimports = ['PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets', 'PySide6.QtMultimedia', 'PySide6.QtMultimediaWidgets']
+hiddenimports = []
 hiddenimports += collect_submodules('bleak')
 hiddenimports += collect_submodules('winrt')
 
 
 a = Analysis(
     ['main.py'],
-    pathex=['.venv\\Lib\\site-packages'],
+    pathex=[],
     binaries=[],
-    datas=[('assets\\app_icon.ico', 'assets'), ('assets\\startup_animation_short.mp4', 'assets'), ('assets\\startup_animation_full.mp4', 'assets')],
+    datas=[('assets/app_icon.ico', 'assets'), ('assets/startup_animation_short.mp4', 'assets'), ('assets/startup_animation_full.mp4', 'assets')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
@@ -40,5 +40,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['assets\\app_icon.ico'],
+    icon=['assets/app_icon.ico'],
 )
